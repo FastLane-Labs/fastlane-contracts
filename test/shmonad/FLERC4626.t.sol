@@ -1,29 +1,31 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity >=0.8.28 <0.9.0;
 
-import "forge-std/Test.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import {ShMonad} from "../../src/shmonad/ShMonad.sol";
+import { CoinbaseUpgradeable } from "../../src/shmonad/CoinbaseUpgradeable.sol";
 import {ShMonadEvents} from "../../src/shmonad/Events.sol";
 import { ShMonadErrors } from "../../src/shmonad/Errors.sol";
-import {BaseTest} from "../base/BaseTest.t.sol";
+import { ShMonadValidatorTest } from "../base/ShMonadTestHelpers.t.sol";
 import { TestShMonad } from "../base/helpers/TestShMonad.sol";
 import { FeeLib } from "../../src/shmonad/libraries/FeeLib.sol";
 import { FeeParams } from "../../src/shmonad/Types.sol";
+import { ICoinbase } from "../../src/shmonad/interfaces/ICoinbase.sol";
 import { IERC4626Custom } from "../../src/shmonad/interfaces/IERC4626Custom.sol";
 import {
     MONAD_EPOCH_LENGTH,
     SCALE,
     RAY,
-    UNSTAKE_BLOCK_DELAY,
-    MIN_VALIDATOR_DEPOSIT,
+    NATIVE_TOKEN,
     ATOMIC_MIN_FEE_WEI,
     BPS_SCALE,
-    OWNER_COMMISSION_ACCOUNT
+    OWNER_COMMISSION_ACCOUNT,
+    UNKNOWN_VAL_ID,
+    FLOAT_PLACEHOLDER
 } from "../../src/shmonad/Constants.sol";
 
-contract FLERC4626Test is BaseTest, ShMonadEvents {
+contract FLERC4626Test is ShMonadValidatorTest, ShMonadEvents {
     using Math for uint256;
 
     address public alice;
@@ -60,12 +62,56 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
     }
 
     function _assetsForBoostFromShares(uint256 shares) internal view returns (uint256 assets) {
-        // Keep expectations aligned with `FLERC4626.boostYield(shares, ...)`, which uses:
-        // `_convertToAssets(..., deductRecentRevenue: false, rounding: Floor)`.
+        // Keep expectations aligned with `FLERC4626.boostYield(shares, ...)`, which uses the smoothed exit basis.
+        assets = shmonad.previewUnstake(shares);
+    }
+
+    function _rawAssetsForBoostFromShares(uint256 shares) internal view returns (uint256 assets) {
         uint256 totalAssets = shmonad.exposeTotalAssets(false);
         uint256 supply = shmonad.totalSupply();
         if (supply == 0) return 0;
-        assets = Math.mulDiv(shares, totalAssets, supply);
+        assets = Math.mulDiv(shares, totalAssets + 1, supply + 1);
+    }
+
+    function _preparePayableBoostSmoothingScenario() internal {
+        vm.startPrank(deployer);
+        shmonad.updateBoostCommission(0);
+        shmonad.setUnstakeFeeCurve(0, 0);
+        vm.stopPrank();
+
+        address passiveHolder = makeAddr("passiveHolder");
+        vm.deal(passiveHolder, 499 ether);
+        vm.prank(passiveHolder);
+        shmonad.deposit{ value: 499 ether }(499 ether, passiveHolder);
+
+        // Keep enough atomic liquidity available that redeem outcomes are governed by recent-revenue smoothing,
+        // not liquidity caps or utilization fees.
+        shmonad.harnessSetAtomicCapital(300 ether, 0);
+    }
+
+    function _startRevenueSmoothingScenario(uint256 rewardAmount)
+        internal
+        returns (uint256 attackerShares, uint256 firstRollBlock)
+    {
+        vm.prank(bob);
+        shmonad.deposit{ value: 50 ether }(50 ether, bob);
+
+        // This holder joins before the reward arrives, matching the timing of the dilution strategy.
+        vm.prank(alice);
+        attackerShares = shmonad.deposit{ value: 10 ether }(10 ether, alice);
+
+        vm.prank(charlie);
+        shmonad.sendValidatorRewards{ value: rewardAmount }(UNKNOWN_VAL_ID, 0);
+
+        // Model a late global roll, followed by another raw epoch that can roll much sooner than the smoother window.
+        vm.roll(block.number + MONAD_EPOCH_LENGTH - 1);
+        staking.harnessSyscallOnEpochChange(false);
+        shmonad.harnessCrankGlobalOnly();
+        firstRollBlock = block.number;
+    }
+
+    function test_FLERC4626_asset_returnsNativeTokenSentinel() public view {
+        assertEq(shmonad.asset(), NATIVE_TOKEN, "asset should be the native MON sentinel");
     }
 
     // ------------------------------------------------------------ //
@@ -73,7 +119,7 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
     // ------------------------------------------------------------ //
     // Scenario: Sender burns their own shares; active validator attribution; no commission; no clamp.
     // Expectation:
-    // - Global earnedRevenue increases by full asset value of burned shares
+    // - Global earnedRevenue increases by the smoothed asset value of burned shares
     // - Active validator current earnedRevenue increases by same amount
     // - Unknown validator bucket unchanged; commission bucket unchanged
     function test_FLERC4626_boostYieldFromShares_self_active_noCommission_noClamp() public {
@@ -84,6 +130,7 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
         // Register and activate a validator; set the block coinbase so attribution is to this validator.
         address validator = _ensureActiveValidator(address(0), "val-active-nc");
         vm.coinbase(validator);
+        uint64 valId = uint64(shmonad.getValidatorIdForCoinbase(validator));
 
         // Deposit so share<->asset rate is ~1:1.
         uint256 depositAmount = 10 ether;
@@ -98,6 +145,9 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
         uint256 expectedAssetValue = _assetsForBoostFromShares(sharesToBurn);
 
         uint256 ownerZeroYieldBefore = shmonad.balanceOfZeroYieldTranche(OWNER_COMMISSION_ACCOUNT);
+        (uint120 globalStakingBefore, uint120 globalNonStakingBefore) = shmonad.getGlobalAllocationRevenue(0);
+        (uint120 validatorStakingBefore, uint120 validatorNonStakingBefore) =
+            shmonad.getValidatorAllocationRevenue(valId, 0);
         this._snapshotActiveBoostNoCommissionBaselineToStorageExternal(validator);
         uint256 expectedBoostAmount = expectedAssetValue;
         if (!useLocalMode) {
@@ -123,6 +173,21 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
 
         this._assertBoostNoCommissionSupplyExternal(sharesToBurn);
         this._assertBoostNoCommissionEarnedRevenueExternal(validator, expectedBoostAmount);
+        (uint120 globalStakingAfter, uint120 globalNonStakingAfter) = shmonad.getGlobalAllocationRevenue(0);
+        (uint120 validatorStakingAfter, uint120 validatorNonStakingAfter) =
+            shmonad.getValidatorAllocationRevenue(valId, 0);
+        assertEq(globalStakingAfter, globalStakingBefore, "boosts should not be booked as staking yield");
+        assertEq(
+            globalNonStakingAfter - globalNonStakingBefore,
+            expectedBoostAmount,
+            "active boost should increase global non-staking allocation revenue"
+        );
+        assertEq(validatorStakingAfter, validatorStakingBefore, "validator staking bucket should remain unchanged");
+        assertEq(
+            validatorNonStakingAfter - validatorNonStakingBefore,
+            expectedBoostAmount,
+            "active boost should increase validator non-staking allocation revenue"
+        );
         this._assertBoostNoCommissionAtomicExternal(expectedBoostAmount);
         this._assertBoostNoCommissionQueuesExternal();
         this._assertBoostNoCommissionEquityExternal();
@@ -281,6 +346,9 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
         uint256 assetsGross = _assetsForBoostFromShares(sharesToBurn);
         uint256 commissionTaken = assetsGross * commissionBps / BPS_SCALE;
         uint256 expectedUnknownRevenue = assetsGross - commissionTaken;
+        (uint120 globalStakingBefore, uint120 globalNonStakingBefore) = shmonad.getGlobalAllocationRevenue(0);
+        (uint120 unknownStakingBefore, uint120 unknownNonStakingBefore) =
+            shmonad.getValidatorAllocationRevenue(UNKNOWN_VAL_ID, 0);
         this._snapshotActiveBoostCommissionClampBaselineToStorageExternal(address(0));
 
         vm.prank(alice);
@@ -291,12 +359,88 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
         // Assertions (use small external calls to avoid via-ir stack-too-deep).
         this._assertBoostNoCommissionSupplyExternal(sharesToBurn);
         this._assertBoostPlaceholderEarnedRevenueExternal(expectedUnknownRevenue);
+        (uint120 globalStakingAfter, uint120 globalNonStakingAfter) = shmonad.getGlobalAllocationRevenue(0);
+        (uint120 unknownStakingAfter, uint120 unknownNonStakingAfter) =
+            shmonad.getValidatorAllocationRevenue(UNKNOWN_VAL_ID, 0);
+        assertEq(globalStakingAfter, globalStakingBefore, "placeholder boost should not touch staking yield");
+        assertEq(globalNonStakingAfter, globalNonStakingBefore, "placeholder boost should not dilute global weights");
+        assertEq(unknownStakingAfter, unknownStakingBefore, "placeholder bucket should not receive staking yield");
+        assertEq(
+            unknownNonStakingAfter - unknownNonStakingBefore,
+            expectedUnknownRevenue,
+            "placeholder boost should accrue in unknown non-staking allocation revenue"
+        );
         this._assertBoostCommissionOwnerZeroYieldExternal(commissionTaken);
         this._assertBoostPlaceholderAtomicUnchangedExternal();
         this._assertBoostNoCommissionQueuesExternal();
         this._assertBoostNoCommissionLiquidityExternal();
         this._assertBoostNoCommissionWorkingCapitalExternal();
         this._assertBoostCommissionEquityDeltaExternal(commissionTaken);
+    }
+
+    function test_FLERC4626_boostYieldFromShares_active_preservesSmoothedExitQuotes() public {
+        if (!useLocalMode) vm.skip(true);
+
+        vm.startPrank(deployer);
+        shmonad.updateBoostCommission(0);
+        shmonad.setUnstakeFeeCurve(0, 0);
+        vm.stopPrank();
+
+        address validator = _ensureActiveValidator(address(0), "smoothed-share-boost");
+        uint64 validatorId = uint64(shmonad.getValidatorIdForCoinbase(validator));
+        staking.harnessSetProposerValId(validatorId);
+        vm.coinbase(validator);
+
+        vm.deal(alice, 100 ether);
+        vm.prank(alice);
+        uint256 holderShares = shmonad.deposit{ value: 100 ether }(100 ether, alice);
+
+        vm.deal(bob, 100 ether);
+        vm.prank(bob);
+        uint256 burnerShares = shmonad.deposit{ value: 100 ether }(100 ether, bob);
+
+        this._ensureNoStakedFundsExternal();
+        staking.harnessSetProposerValId(validatorId);
+        vm.coinbase(validator);
+
+        vm.deal(charlie, 100 ether);
+        vm.prank(charlie);
+        shmonad.boostYield{ value: 100 ether }(charlie);
+
+        // Give the active share-burn path enough atomic headroom that the revenue amount is not clamped.
+        shmonad.harnessSetAtomicCapital(uint128(shmonad.exposeTotalAssets(false)), 0);
+
+        uint256 sharesToBurn = burnerShares / 2;
+        uint256 rawBoostValue = _rawAssetsForBoostFromShares(sharesToBurn);
+        uint256 smoothedBoostValue = _assetsForBoostFromShares(sharesToBurn);
+        assertGt(rawBoostValue, smoothedBoostValue, "fixture must have unsmoothed raw value above exit value");
+
+        uint256 redeemQuoteBefore = shmonad.previewRedeem(holderShares);
+        uint256 unstakeQuoteBefore = shmonad.previewUnstake(holderShares);
+        uint256 smoothedEquityBefore = shmonad.exposeTotalAssets(true);
+        uint256 supplyBefore = shmonad.totalSupply();
+
+        uint256 oldStyleSmoothedEquity =
+            smoothedEquityBefore > rawBoostValue ? smoothedEquityBefore - rawBoostValue : 0;
+        uint256 oldStyleUnstakeQuote =
+            Math.mulDiv(holderShares, oldStyleSmoothedEquity + 1, supplyBefore - sharesToBurn + 1);
+        assertLt(oldStyleUnstakeQuote, unstakeQuoteBefore, "raw boost accounting would reduce exit quotes");
+
+        (, uint120 earnedRevenueBefore) = shmonad.getGlobalRevenue(0);
+
+        vm.prank(bob);
+        vm.expectEmit(true, true, true, true, address(shMonad));
+        emit BoostYield(bob, bob, 0, smoothedBoostValue, true);
+        shmonad.boostYield(sharesToBurn, bob, bob);
+
+        (, uint120 earnedRevenueAfter) = shmonad.getGlobalRevenue(0);
+        assertEq(
+            uint256(earnedRevenueAfter) - uint256(earnedRevenueBefore),
+            smoothedBoostValue,
+            "share-burn boost should add only smoothed exit value to current revenue"
+        );
+        assertGe(shmonad.previewRedeem(holderShares), redeemQuoteBefore, "redeem quote should not decrease");
+        assertGe(shmonad.previewUnstake(holderShares), unstakeQuoteBefore, "unstake quote should not decrease");
     }
 
     
@@ -493,62 +637,6 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
         assertEq(totalAssets, currentLiquidity, "totalAssets must equal current liquidity");
     }
 
-    function _advanceEpochAndCrank() internal {
-        vm.roll(block.number + UNSTAKE_BLOCK_DELAY + 1);
-        staking.harnessSyscallOnEpochChange(false);
-        if (!useLocalMode) {
-            // Fork-mode optimization:
-            // `while(!crank()) {}` iterates the entire active validator set on mainnet forks (dozens of validators),
-            // which makes this file's tests painfully slow. For ERC-4626 semantics we primarily need the *global* crank
-            // effects (target liquidity updates, smoother updates, internal epoch bump) and not per-validator settlement.
-            uint64 internalEpochBefore = shmonad.getInternalEpoch();
-            for (uint256 i = 0; i < 4; i++) {
-                shmonad.harnessCrankGlobalOnly();
-                if (shmonad.getInternalEpoch() > internalEpochBefore) {
-                    return;
-                }
-            }
-            revert("fork: crank did not advance internal epoch");
-        }
-
-        while (!shmonad.crank()) {}
-    }
-
-    function _ensureActiveValidator(address validator, string memory tag) internal returns (address) {
-        // Fork-mode: do not register new validators into the forked mainnet ShMonad / precompile mirror.
-        // Use an existing active validator from the onchain registry.
-        if (!useLocalMode) {
-            (uint64[] memory ids, address[] memory coinbases) = shmonad.listActiveValidators();
-            require(ids.length != 0, "no active validators on fork");
-            require(coinbases[0] != address(0), "active validator coinbase is zero");
-            staking.harnessSetProposerValId(ids[0]);
-            return coinbases[0];
-        }
-
-        address val = validator == address(0) ? makeAddr(tag) : validator;
-        vm.startPrank(deployer);
-        uint64 valId = staking.registerValidator(val);
-        shMonad.addValidator(valId, val);
-        vm.stopPrank();
-
-        staking.harnessEnsureDelegator(valId, address(shMonad));
-        vm.deal(val, MIN_VALIDATOR_DEPOSIT);
-        vm.startPrank(val);
-        staking.delegate{ value: MIN_VALIDATOR_DEPOSIT }(valId);
-        vm.stopPrank();
-
-        bool active;
-        for (uint256 i = 0; i < 3; ++i) {
-            _advanceEpochAndCrank();
-            if (shMonad.isValidatorActive(valId)) {
-                active = true;
-                break;
-            }
-        }
-        require(active, "validator should be active");
-        return val;
-    }
-
     // ------------------------------------------------------------ //
     // Extreme amount previews: demonstrate no overflow at ~1.14e32 //
     // 1e32 = 100 trillion MON, far more than total supply          //
@@ -637,8 +725,18 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
     function test_FLERC4626_boostYield_Payable_EmitsEvent() public {
         uint256 boostValue = 1 ether;
         address originator = bob; // distinct from sender to verify yieldOriginator
+        // Normalize fork state and exercise the current-revenue liquidity offset deterministically.
+        shmonad.harnessSetGlobalRevenue(0, 0);
+        shmonad.harnessSetAtomicCapital(10 ether, 2 ether);
         uint256 initialContractBalance = address(shmonad).balance;
         uint256 initialPoolLiq = shmonad.getCurrentLiquidity();
+        (, uint128 distributedBefore) = shmonad.getAtomicCapital();
+        (uint120 allocatedRevenueBefore, uint120 earnedRevenueBefore) = shmonad.getGlobalRevenue(0);
+        (,,,, uint16 boostCommissionRate,) = shmonad.getAdminValues();
+        uint256 availableRevenueBefore = uint256(earnedRevenueBefore - allocatedRevenueBefore);
+        uint256 netPooledBoost = boostValue - boostValue * boostCommissionRate / BPS_SCALE;
+        uint256 expectedLiquidityDelta = Math.min(availableRevenueBefore + netPooledBoost, distributedBefore)
+            - Math.min(availableRevenueBefore, distributedBefore);
 
         vm.startPrank(alice);
         // Expect: sender=alice, yieldOriginator=bob, validatorId=0, amount=boostValue, sharesBurned=false
@@ -654,12 +752,258 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
             initialContractBalance + boostValue,
             "Contract balance should increase by boostValue"
         );
-        // Pool liquidity should not change as yield is only realized on epoch change
+        // Current revenue offsets utilized atomic liquidity, so liquid fork state may expose the net boost immediately.
         assertEq(
             shmonad.getCurrentLiquidity(),
-            initialPoolLiq,
-            "Pool liquidity should not change"
+            initialPoolLiq + expectedLiquidityDelta,
+            "Pool liquidity should reflect current revenue offset"
         );
+    }
+
+    function test_FLERC4626_boostYield_unknownProposer_smoothsImmediateRedeem() public {
+        uint256 attackerDeposit = 100 ether;
+        uint256 boostAmount = 100 ether;
+        _preparePayableBoostSmoothingScenario();
+
+        // The mock falls back to block.coinbase when the proposer override is zero; address(0) maps to UNKNOWN.
+        staking.harnessSetProposerValId(0);
+        vm.coinbase(address(0));
+
+        vm.deal(alice, attackerDeposit);
+        vm.prank(alice);
+        uint256 attackerShares = shmonad.deposit{ value: attackerDeposit }(attackerDeposit, alice);
+
+        (, uint120 globalEarnedBefore) = shmonad.getGlobalRevenue(0);
+        (, uint120 globalNonStakingBefore) = shmonad.getGlobalAllocationRevenue(0);
+        (,,, uint120 unknownEarnedBefore) = shmonad.getValidatorRewards(UNKNOWN_VAL_ID);
+
+        vm.deal(bob, boostAmount);
+        vm.prank(bob);
+        shmonad.boostYield{ value: boostAmount }(bob);
+
+        (, uint120 globalEarnedAfter) = shmonad.getGlobalRevenue(0);
+        (, uint120 globalNonStakingAfter) = shmonad.getGlobalAllocationRevenue(0);
+        (,,, uint120 unknownEarnedAfter) = shmonad.getValidatorRewards(UNKNOWN_VAL_ID);
+
+        assertEq(globalEarnedAfter - globalEarnedBefore, boostAmount, "UNKNOWN boost should enter global revenue");
+        assertEq(
+            globalNonStakingAfter - globalNonStakingBefore,
+            boostAmount,
+            "UNKNOWN boost should enter global non-staking revenue"
+        );
+        assertEq(
+            unknownEarnedAfter - unknownEarnedBefore,
+            boostAmount,
+            "UNKNOWN boost should retain validator-level attribution"
+        );
+
+        uint256 immediateRedeemQuote = shmonad.previewRedeem(attackerShares);
+        assertLe(
+            immediateRedeemQuote,
+            attackerDeposit,
+            "recent UNKNOWN proposer revenue should not be claimable by an immediate redeem"
+        );
+
+        vm.prank(alice);
+        uint256 redeemed = shmonad.redeem(attackerShares, alice, alice);
+        assertLe(redeemed, attackerDeposit, "immediate redeem should not capture the boost");
+    }
+
+    function test_FLERC4626_boostYield_deactivatedProposer_recordsGlobalRevenue() public {
+        uint256 boostAmount = 13 ether;
+        (address proposer, uint64 proposerValId) = _ensureActiveValidatorWithId(address(0), "deactivated-proposer");
+        _preparePayableBoostSmoothingScenario();
+
+        vm.prank(deployer);
+        shmonad.deactivateValidator(proposerValId);
+        staking.harnessSetProposerValId(proposerValId);
+
+        (, uint120 globalEarnedBefore) = shmonad.getGlobalRevenue(0);
+        (, uint120 globalNonStakingBefore) = shmonad.getGlobalAllocationRevenue(0);
+        (, uint120 proposerEarnedBefore) = shmonad.exposeValidatorRewardsCurrent(proposer);
+        (,,, uint120 unknownEarnedBefore) = shmonad.getValidatorRewards(UNKNOWN_VAL_ID);
+
+        vm.deal(bob, boostAmount);
+        vm.prank(bob);
+        shmonad.boostYield{ value: boostAmount }(bob);
+
+        (, uint120 globalEarnedAfter) = shmonad.getGlobalRevenue(0);
+        (, uint120 globalNonStakingAfter) = shmonad.getGlobalAllocationRevenue(0);
+        (, uint120 proposerEarnedAfter) = shmonad.exposeValidatorRewardsCurrent(proposer);
+        (,,, uint120 unknownEarnedAfter) = shmonad.getValidatorRewards(UNKNOWN_VAL_ID);
+
+        assertEq(globalEarnedAfter - globalEarnedBefore, boostAmount, "deactivated boost should be smoothed");
+        assertEq(
+            globalNonStakingAfter - globalNonStakingBefore,
+            boostAmount,
+            "deactivated boost should enter global allocation revenue"
+        );
+        assertEq(proposerEarnedAfter, proposerEarnedBefore, "inactive proposer should not receive direct attribution");
+        assertEq(unknownEarnedAfter - unknownEarnedBefore, boostAmount, "inactive proposer should route via UNKNOWN");
+    }
+
+    function test_FLERC4626_sendValidatorRewards_unknownValidator_smoothsImmediateRedeem() public {
+        uint256 attackerDeposit = 100 ether;
+        uint256 rewardAmount = 100 ether;
+        _preparePayableBoostSmoothingScenario();
+
+        vm.deal(alice, attackerDeposit);
+        vm.prank(alice);
+        uint256 attackerShares = shmonad.deposit{ value: attackerDeposit }(attackerDeposit, alice);
+
+        (, uint120 globalEarnedBefore) = shmonad.getGlobalRevenue(0);
+        (, uint120 globalNonStakingBefore) = shmonad.getGlobalAllocationRevenue(0);
+        (,,, uint120 unknownEarnedBefore) = shmonad.getValidatorRewards(UNKNOWN_VAL_ID);
+        (, uint120 unknownNonStakingBefore) = shmonad.getValidatorAllocationRevenue(UNKNOWN_VAL_ID, 0);
+
+        vm.deal(bob, rewardAmount);
+        vm.prank(bob);
+        shmonad.sendValidatorRewards{ value: rewardAmount }(uint64(UNKNOWN_VAL_ID), 0);
+
+        (, uint120 globalEarnedAfter) = shmonad.getGlobalRevenue(0);
+        (, uint120 globalNonStakingAfter) = shmonad.getGlobalAllocationRevenue(0);
+        (,,, uint120 unknownEarnedAfter) = shmonad.getValidatorRewards(UNKNOWN_VAL_ID);
+        (, uint120 unknownNonStakingAfter) = shmonad.getValidatorAllocationRevenue(UNKNOWN_VAL_ID, 0);
+
+        assertEq(globalEarnedAfter - globalEarnedBefore, rewardAmount, "UNKNOWN rewards should enter global revenue");
+        assertEq(
+            globalNonStakingAfter,
+            globalNonStakingBefore,
+            "UNKNOWN rewards should not change global allocation revenue"
+        );
+        assertEq(
+            unknownEarnedAfter - unknownEarnedBefore,
+            rewardAmount,
+            "UNKNOWN rewards should retain validator-level attribution"
+        );
+        assertEq(
+            unknownNonStakingAfter - unknownNonStakingBefore,
+            rewardAmount,
+            "UNKNOWN rewards should enter placeholder allocation bucket"
+        );
+
+        uint256 immediateRedeemQuote = shmonad.previewRedeem(attackerShares);
+        assertLe(
+            immediateRedeemQuote,
+            attackerDeposit,
+            "recent UNKNOWN validator rewards should not be claimable by an immediate redeem"
+        );
+
+        vm.prank(alice);
+        uint256 redeemed = shmonad.redeem(attackerShares, alice, alice);
+        assertLe(redeemed, attackerDeposit, "immediate redeem should not capture validator rewards");
+    }
+
+    function test_FLERC4626_inactiveRewardsPayableRedirect_smoothsImmediateRedeem() public {
+        if (!useLocalMode) vm.skip(true);
+
+        uint256 attackerDeposit = 100 ether;
+        uint120 rewardsPayable = 100 ether;
+        _preparePayableBoostSmoothingScenario();
+
+        uint64 valId = staking.registerValidator(makeAddr("redirectRewardsAuth"));
+        vm.prank(deployer);
+        shmonad.addValidator(valId, makeAddr("redirectRewardsCoinbase"));
+
+        shmonad.harnessSetValidatorFlags(valId, false, false, false);
+        shmonad.harnessSetValidatorRewardsAt(valId, -1, rewardsPayable, 0);
+        shmonad.harnessSetGlobalLiabilities(rewardsPayable, 0);
+        shmonad.harnessSetWorkingCapital(0, rewardsPayable);
+        shmonad.harnessSetGlobalCashFlows(0, 0);
+        shmonad.harnessSetGlobalRevenue(0, 0);
+
+        vm.deal(alice, attackerDeposit);
+        vm.prank(alice);
+        uint256 attackerShares = shmonad.deposit{ value: attackerDeposit }(attackerDeposit, alice);
+
+        (, uint120 globalEarnedBefore) = shmonad.getGlobalRevenue(0);
+
+        shmonad.harnessSettleValidatorRewardsPayable(valId, shmonad.getValidatorCoinbase(valId));
+
+        (, uint120 globalEarnedAfter) = shmonad.getGlobalRevenue(0);
+        assertEq(
+            globalEarnedAfter - globalEarnedBefore,
+            rewardsPayable,
+            "redirected inactive rewards should enter global revenue"
+        );
+
+        uint256 immediateRedeemQuote = shmonad.previewRedeem(attackerShares);
+        assertLe(
+            immediateRedeemQuote,
+            attackerDeposit,
+            "redirected inactive rewards should not be claimable by an immediate redeem"
+        );
+
+        vm.prank(alice);
+        uint256 redeemed = shmonad.redeem(attackerShares, alice, alice);
+        assertLe(redeemed, attackerDeposit, "immediate redeem should not capture redirected rewards");
+    }
+
+    function test_FLERC4626_recoveredCoinbaseRewards_smoothImmediateExitQuotes() public {
+        if (!useLocalMode) vm.skip(true);
+
+        uint256 attackerDeposit = 100 ether;
+        uint256 rewardAmount = 100 ether;
+        _preparePayableBoostSmoothingScenario();
+
+        address validatorAuth = makeAddr("recoveredCoinbaseRewardAuth");
+        uint64 valId = staking.registerValidator(validatorAuth);
+
+        vm.prank(deployer);
+        address coinbase = shmonad.addValidator(valId);
+
+        uint256 minStake = staking.MIN_VALIDATE_STAKE();
+        vm.deal(validatorAuth, minStake);
+        vm.prank(validatorAuth);
+        staking.delegate{ value: minStake }(valId);
+
+        // Prime ShMonad's local active-set view before creating rewards payable for the validator.
+        _advanceEpochAndCrankValidator(valId);
+        _advanceEpochAndCrankValidator(valId);
+
+        vm.deal(bob, rewardAmount);
+        vm.prank(bob);
+        shmonad.sendValidatorRewards{ value: rewardAmount }(valId, 0);
+
+        vm.prank(validatorAuth);
+        staking.undelegate(valId, minStake, 1);
+
+        _advanceEpochAndCrankValidator(valId);
+
+        (, uint256 unpaidRewards) = ICoinbase(coinbase).getUnpaidBalances();
+        (uint128 globalRewardsPayable,,) = shmonad.globalLiabilities();
+        assertEq(globalRewardsPayable, 0, "ShMonad liability should be cleared before recovery");
+        assertEq(unpaidRewards, rewardAmount, "coinbase should hold unpaid delegate rewards");
+
+        vm.deal(alice, attackerDeposit);
+        vm.prank(alice);
+        uint256 attackerShares = shmonad.deposit{ value: attackerDeposit }(attackerDeposit, alice);
+
+        uint256 immediateRedeemQuoteBefore = shmonad.previewRedeem(attackerShares);
+        uint256 immediateUnstakeQuoteBefore = shmonad.previewUnstake(attackerShares);
+        (, uint120 globalEarnedBefore) = shmonad.getGlobalRevenue(0);
+
+        CoinbaseUpgradeable(payable(coinbase)).donateUnpaidRewardsToShMonad();
+
+        (, uint120 globalEarnedAfter) = shmonad.getGlobalRevenue(0);
+        assertEq(globalEarnedAfter - globalEarnedBefore, rewardAmount, "recovered rewards should enter smoothing");
+        assertEq(
+            shmonad.previewRedeem(attackerShares),
+            immediateRedeemQuoteBefore,
+            "immediate redeem quote should exclude recovered rewards"
+        );
+        assertEq(
+            shmonad.previewUnstake(attackerShares),
+            immediateUnstakeQuoteBefore,
+            "immediate unstake quote should exclude recovered rewards"
+        );
+
+        uint256 redeemableShares = shmonad.maxRedeem(alice);
+        assertGt(redeemableShares, 0, "setup should leave some immediately redeemable liquidity");
+
+        vm.prank(alice);
+        uint256 redeemed = shmonad.redeem(redeemableShares, alice, alice);
+        assertLe(redeemed, attackerDeposit, "immediate redeem should not capture recovered rewards");
     }
 
     function test_FLERC4626_boostYield_BurnShares_EmitsEvent() public {
@@ -925,6 +1269,30 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
         );
     }
 
+    function test_FLERC4626_maxEntryLimits_reflectClosedStatus() public {
+        assertEq(shmonad.maxDeposit(alice), type(uint128).max, "deposits should be available while open");
+        assertEq(shmonad.maxMint(alice), type(uint128).max, "mints should be available while open");
+
+        vm.prank(deployer);
+        shmonad.setClosedStatus(true);
+
+        assertEq(shmonad.maxDeposit(alice), 0, "closed vault should report no deposit capacity");
+        assertEq(shmonad.maxMint(alice), 0, "closed vault should report no mint capacity");
+
+        vm.startPrank(alice);
+        vm.expectRevert(ShMonadErrors.NotWhenClosed.selector);
+        shmonad.deposit{ value: 1 ether }(1 ether, alice);
+        vm.expectRevert(ShMonadErrors.NotWhenClosed.selector);
+        shmonad.mint{ value: 1 ether }(1 ether, alice);
+        vm.stopPrank();
+
+        vm.prank(deployer);
+        shmonad.setClosedStatus(false);
+
+        assertEq(shmonad.maxDeposit(alice), type(uint128).max, "deposit capacity should recover after reopening");
+        assertEq(shmonad.maxMint(alice), type(uint128).max, "mint capacity should recover after reopening");
+    }
+
     // Previews should never revert and ignore liquidity caps
     function test_FLERC4626_previewsIgnoreLiquidity_largeRequests() public view {
         // No deposit needed; previews must not revert
@@ -1108,15 +1476,182 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
         }
     }
 
+    function test_FLERC4626_globalRollWithoutNewRevenuePreservesActiveSmoother() public {
+        if (!useLocalMode) vm.skip(true);
+
+        (uint256 attackerShares, uint256 firstRollBlock) = _startRevenueSmoothingScenario(12 ether);
+        (uint120 smootherRevenueBefore, uint64 smootherBlockBefore) = shmonad.exposeRevenueSmoother();
+        assertEq(smootherRevenueBefore, 12 ether, "first roll should begin smoothing the reward");
+        assertEq(uint256(smootherBlockBefore), firstRollBlock, "first roll should record its start block");
+
+        vm.roll(firstRollBlock + 5_001);
+        staking.harnessSyscallOnEpochChange(false);
+
+        uint256 offsetBefore = shmonad.exposeRecentRevenueOffset();
+        uint256 quoteBefore = shmonad.previewUnstake(attackerShares);
+        assertGt(offsetBefore, 0, "prior reward should still be partially hidden");
+
+        shmonad.harnessCrankGlobalOnly();
+
+        (uint120 smootherRevenueAfter, uint64 smootherBlockAfter) = shmonad.exposeRevenueSmoother();
+        assertEq(smootherRevenueAfter, smootherRevenueBefore, "zero-revenue roll should retain the smoother balance");
+        assertEq(smootherBlockAfter, smootherBlockBefore, "zero-revenue roll should retain the release schedule");
+        assertEq(shmonad.exposeRecentRevenueOffset(), offsetBefore, "global roll should preserve the hidden offset");
+        assertEq(shmonad.previewUnstake(attackerShares), quoteBefore, "global roll should preserve the exit quote");
+
+        vm.prank(alice);
+        shmonad.requestUnstake(attackerShares);
+        (uint128 requestedAmount,) = shmonad.getUnstakeRequest(alice);
+        assertEq(uint256(requestedAmount), quoteBefore, "unstake should not crystallize prematurely released revenue");
+    }
+
+    function test_FLERC4626_smallerNewRevenueKeepsPriorSmootherSchedule() public {
+        if (!useLocalMode) vm.skip(true);
+
+        (, uint256 firstRollBlock) = _startRevenueSmoothingScenario(12 ether);
+        vm.roll(firstRollBlock + 5_001);
+
+        uint256 newRevenue = 3 ether;
+        vm.prank(charlie);
+        shmonad.sendValidatorRewards{ value: newRevenue }(UNKNOWN_VAL_ID, 0);
+        staking.harnessSyscallOnEpochChange(false);
+
+        uint256 offsetBefore = shmonad.exposeRecentRevenueOffset();
+        assertGt(offsetBefore, newRevenue, "offset should include the partially vested prior reward");
+
+        shmonad.harnessCrankGlobalOnly();
+
+        (uint120 smootherRevenue, uint64 smootherBlock) = shmonad.exposeRevenueSmoother();
+        assertGt(smootherRevenue, 12 ether, "stored balance should be rebased to include the new revenue");
+        assertEq(uint256(smootherBlock), firstRollBlock, "larger prior cohort should retain its release schedule");
+        assertEq(shmonad.exposeRecentRevenueOffset(), offsetBefore, "global roll should preserve the hidden offset");
+
+        (, uint120 rolledRevenue) = shmonad.getGlobalRevenue(-1);
+        assertEq(rolledRevenue, newRevenue, "smoother rebasing should not alter historical revenue accounting");
+
+        vm.roll(firstRollBlock + MONAD_EPOCH_LENGTH);
+        assertEq(shmonad.exposeRecentRevenueOffset(), 0, "combined balance should retain the prior expiry");
+    }
+
+    function test_FLERC4626_largerNewRevenueRestartsSmootherSchedule() public {
+        if (!useLocalMode) vm.skip(true);
+
+        (, uint256 firstRollBlock) = _startRevenueSmoothingScenario(12 ether);
+        vm.roll(firstRollBlock + MONAD_EPOCH_LENGTH / 2);
+
+        uint256 newRevenue = 7 ether;
+        vm.prank(charlie);
+        shmonad.sendValidatorRewards{ value: newRevenue }(UNKNOWN_VAL_ID, 0);
+        staking.harnessSyscallOnEpochChange(false);
+
+        uint256 offsetBefore = shmonad.exposeRecentRevenueOffset();
+        shmonad.harnessCrankGlobalOnly();
+
+        (uint120 smootherRevenue, uint64 smootherBlock) = shmonad.exposeRevenueSmoother();
+        assertEq(smootherRevenue, 13 ether, "new schedule should include the prior residual and new revenue");
+        assertEq(uint256(smootherBlock), block.number, "larger new cohort should restart the schedule");
+        assertEq(shmonad.exposeRecentRevenueOffset(), offsetBefore, "global roll should preserve the hidden offset");
+
+        vm.roll(uint256(smootherBlock) + MONAD_EPOCH_LENGTH);
+        assertEq(shmonad.exposeRecentRevenueOffset(), 0, "restarted smoother should release after one full window");
+    }
+
+    function test_FLERC4626_dustRevenueDoesNotRestartPriorSmoother() public {
+        if (!useLocalMode) vm.skip(true);
+
+        (, uint256 firstRollBlock) = _startRevenueSmoothingScenario(12 ether);
+        vm.roll(firstRollBlock + MONAD_EPOCH_LENGTH / 2);
+
+        vm.prank(charlie);
+        shmonad.sendValidatorRewards{ value: 1 }(UNKNOWN_VAL_ID, 0);
+        staking.harnessSyscallOnEpochChange(false);
+        uint256 offsetBefore = shmonad.exposeRecentRevenueOffset();
+        shmonad.harnessCrankGlobalOnly();
+
+        (uint120 smootherRevenue, uint64 smootherBlock) = shmonad.exposeRevenueSmoother();
+        assertEq(smootherRevenue, 12 ether + 2, "dust should be rebased into the prior schedule");
+        assertEq(uint256(smootherBlock), firstRollBlock, "dust should not restart the prior schedule");
+        assertEq(shmonad.exposeRecentRevenueOffset(), offsetBefore, "dust roll should preserve the hidden offset");
+
+        vm.roll(firstRollBlock + MONAD_EPOCH_LENGTH);
+        assertEq(shmonad.exposeRecentRevenueOffset(), 0, "dust should release with the larger prior cohort");
+    }
+
+    function test_FLERC4626_atomicFeeDoesNotIncreaseImmediateTraditionalUnstakeQuote() public {
+        if (!useLocalMode) vm.skip(true);
+
+        vm.startPrank(deployer);
+        shmonad.setPoolTargetLiquidityPercentage(SCALE);
+        shmonad.setUnstakeFeeCurve(RAY / 10, 0);
+        vm.stopPrank();
+
+        vm.prank(bob);
+        shmonad.deposit{ value: 50 ether }(50 ether, bob);
+        vm.prank(alice);
+        shmonad.deposit{ value: 10 ether }(10 ether, alice);
+        this._ensureNoStakedFundsExternal();
+
+        vm.prank(charlie);
+        uint256 searcherShares = shmonad.deposit{ value: 10 ether }(10 ether, charlie);
+        uint256 quoteBefore = shmonad.convertToAssets(searcherShares);
+
+        uint256 withdrawNet = 2 ether;
+        (, uint256 grossAssets, uint256 feeAssets) = shmonad.previewWithdrawDetailed(withdrawNet);
+        assertGt(feeAssets, 0, "atomic withdraw should charge a fee");
+        assertGt(grossAssets, withdrawNet, "withdraw should burn shares at gross value");
+
+        vm.prank(alice);
+        shmonad.withdraw(withdrawNet, alice, alice);
+
+        uint256 quoteAfter = shmonad.convertToAssets(searcherShares);
+        assertLe(quoteAfter, quoteBefore + 2, "retained fee should not lift immediate traditional quote");
+
+        vm.prank(charlie);
+        shmonad.requestUnstake(searcherShares);
+        (uint128 requestedAmount,) = shmonad.getUnstakeRequest(charlie);
+        assertLe(uint256(requestedAmount), quoteBefore + 2, "request should not lock in the retained fee");
+    }
+
+    function test_FLERC4626_redeemAccountsAtomicFeeAsCurrentRevenue() public {
+        if (!useLocalMode) vm.skip(true);
+
+        vm.startPrank(deployer);
+        shmonad.setPoolTargetLiquidityPercentage(SCALE);
+        shmonad.setUnstakeFeeCurve(RAY / 10, 0);
+        vm.stopPrank();
+
+        vm.prank(alice);
+        shmonad.deposit{ value: 40 ether }(40 ether, alice);
+        this._ensureNoStakedFundsExternal();
+
+        uint256 shares = shmonad.balanceOf(alice) / 4;
+        (uint256 grossAssets, uint256 feeAssets, uint256 netAssets) = shmonad.previewRedeemDetailed(shares);
+        assertGt(feeAssets, 0, "atomic redeem should charge a fee");
+        assertEq(grossAssets - feeAssets, netAssets, "redeem preview should split gross and fee");
+
+        (uint120 queueToStakeBefore,) = shmonad.getGlobalCashFlows(0);
+        (uint120 allocatedRevenueBefore, uint120 earnedRevenueBefore) = shmonad.getGlobalRevenue(0);
+        (, uint128 distributedBefore) = shmonad.getAtomicCapital();
+
+        vm.prank(alice);
+        uint256 assetsOut = shmonad.redeem(shares, alice, alice);
+
+        (uint120 queueToStakeAfter,) = shmonad.getGlobalCashFlows(0);
+        (uint120 allocatedRevenueAfter, uint120 earnedRevenueAfter) = shmonad.getGlobalRevenue(0);
+        (, uint128 distributedAfter) = shmonad.getAtomicCapital();
+
+        assertEq(assetsOut, netAssets, "redeem should pay net assets");
+        assertEq(allocatedRevenueAfter, allocatedRevenueBefore, "fee should not be pre-allocated");
+        assertEq(earnedRevenueAfter - earnedRevenueBefore, feeAssets, "fee should enter current earned revenue");
+        assertEq(queueToStakeAfter - queueToStakeBefore, feeAssets, "fee should remain available to stake");
+        assertEq(distributedAfter - distributedBefore, grossAssets, "raw distributed should track gross burned value");
+    }
+
     // Scenario: zero target liquidity should clamp both maxWithdraw and maxRedeem to zero.
     // Steps:
     // 1) Deposit funds, set target liquidity to zero, and crank once.
     // 2) Assert `maxWithdraw` and `maxRedeem` both report zero while liquidity is zeroed.
     function test_FLERC4626_targetZero_clampsMaxWithdrawAndRedeemToZero() public {
-        // Fork mode runs against existing mainnet state with non-trivial atomic pool utilization.
-        // In that environment, setting a 0% target can only reduce allocated liquidity down to the utilized floor,
-        // so the "allocated == 0" assertions from local mode do not hold.
-        if (!useLocalMode) vm.skip(true);
         vm.deal(user, 10 ether);
         vm.prank(user);
         shMonad.deposit{ value: 10 ether }(10 ether, user);
@@ -1137,9 +1672,6 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
     // 1) Deposit shares, set liquidity target to zero, configure fee curve to full utilization.
     // 2) After cranking, confirm previewRedeem returns zero while gross assets remain positive.
     function test_FLERC4626_fullFeeCapAtZeroTarget_makesPreviewRedeemZero() public {
-        // Fork mode runs against existing mainnet state with non-trivial atomic pool utilization.
-        // Zeroing the target percent cannot force the pool allocation to zero, so this "zero-liquidity" test is local-only.
-        if (!useLocalMode) vm.skip(true);
         vm.deal(user, 12 ether);
         vm.prank(user);
         uint256 minted = shMonad.deposit{ value: 12 ether }(12 ether, user);
@@ -1156,6 +1688,49 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
         uint256 shares = minted / 3;
         assertGt(shMonad.convertToAssets(shares), 0, "gross assets should remain positive");
         assertEq(shMonad.previewRedeem(shares), 0, "previewRedeem should return zero under full fee cap and zero liquidity");
+    }
+
+    function test_FLERC4626_fullyUtilizedPoolCannotPinZeroTarget() public {
+        // Exact full utilization requires a holder with enough shares to consume the entire deterministic local float.
+        if (!useLocalMode) vm.skip(true);
+
+        vm.prank(deployer);
+        shmonad.setUnstakeFeeCurve(0, 0);
+
+        vm.prank(alice);
+        shmonad.deposit{ value: 100 ether }(100 ether, alice);
+
+        this._ensureNoStakedFundsExternal();
+
+        vm.prank(deployer);
+        shmonad.setPoolTargetLiquidityPercentage(SCALE / 2);
+        _advanceEpochAndCrank();
+
+        uint256 availableLiquidity = shmonad.getCurrentLiquidity();
+        assertGt(availableLiquidity, 0, "fixture should provision atomic liquidity");
+        assertLe(availableLiquidity, shmonad.maxWithdraw(alice), "holder should be able to consume the full float");
+
+        vm.prank(alice);
+        shmonad.withdraw(availableLiquidity, alice, alice);
+
+        (uint128 allocatedBefore, uint128 distributedBefore) = shmonad.getAtomicCapital();
+        assertGt(allocatedBefore, 0, "fixture should retain a nonzero target");
+        assertEq(distributedBefore, allocatedBefore, "withdrawal should fully utilize the pool");
+
+        vm.prank(deployer);
+        shmonad.setPoolTargetLiquidityPercentage(0);
+        _advanceEpochAndCrank();
+
+        (uint128 allocatedAfter, uint128 distributedAfter) = shmonad.getAtomicCapital();
+        assertEq(allocatedAfter, 0, "zero target should retire the user-utilized allocation");
+        assertEq(distributedAfter, 0, "user utilization should retire proportionally");
+        assertEq(shmonad.getCurrentLiquidity(), 0, "retired pool should expose no instant liquidity");
+        assertEq(shmonad.scaledTargetLiquidityPercentage(), 0, "zero target should become active");
+        assertEq(
+            shmonad.exposePendingTargetAtomicLiquidityPercent(),
+            FLOAT_PLACEHOLDER,
+            "zero target should finish applying"
+        );
     }
 
     // Scenario: setUnstakeFeeCurve enforces RAY bounds for intercept, slope, and their sum.
@@ -1950,7 +2525,7 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
     }
 
     // ------------------------------------------------------------ //
-    //                    Audit Fix POCs                            //
+    //                    Regression Tests                          //
     // ------------------------------------------------------------ //
     // Regression for previously-exploitable pattern where repeated instant
     // withdrawals could exceed the intended cap by inflating allocatedAmount
@@ -1966,7 +2541,7 @@ contract FLERC4626Test is BaseTest, ShMonadEvents {
     // 6) Attacker repeatedly withdraws up to maxWithdraw(owner) until capped
     // 7) Assert total net withdrawn does NOT exceed the theoretical cap:
     //    (allocated - distributed) + (earnedRevenue - allocatedRevenue)
-    function test_AuditFixPOC_repeatedWithdraw_cannotExceedAllocatedPlusEarnedRevenue() public {
+    function test_FLERC4626_repeatedWithdraw_cannotExceedAllocatedPlusEarnedRevenue() public {
         // Ensure no commission on validator revenue so "earnedRevenue" equals the sent amount
         vm.prank(deployer);
         shmonad.updateBoostCommission(0);

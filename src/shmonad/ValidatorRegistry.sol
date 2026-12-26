@@ -4,24 +4,31 @@ pragma solidity >=0.8.28 <0.9.0;
 import { FixedPointMathLib as Math } from "@solady/utils/FixedPointMathLib.sol";
 import { SafeTransferLib } from "@solady/utils/SafeTransferLib.sol";
 import { SafeCastLib } from "@solady/utils/SafeCastLib.sol";
+import { LibClone } from "@solady/utils/LibClone.sol";
+import { UpgradeableBeacon } from "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 
-// import { TestnetHarness } from "./testnet/TestnetHarness.sol";
 import { FastLaneERC4626 } from "./FLERC4626.sol";
-import { Coinbase } from "./Coinbase.sol";
-import { STAKING_GAS_BUFFER, STAKING_GAS_GET_VALIDATOR } from "./Constants.sol";
+import { CoinbaseUpgradeable } from "./CoinbaseUpgradeable.sol";
+import {
+    STAKING_GAS_BUFFER,
+    STAKING_GAS_GET_VALIDATOR,
+    RAY,
+    MAX_NON_STAKING_REVENUE_MULTIPLIER_RAY
+} from "./Constants.sol";
 import {
     Epoch,
     PendingBoost,
     CashFlows,
     ValidatorStats,
     StakingEscrow,
+    AllocationRevenue,
     ValidatorData,
     ValidatorDataStorage
 } from "./Types.sol";
 import { StorageLib } from "./libraries/StorageLib.sol";
 import { IMonadStaking } from "./interfaces/IMonadStaking.sol";
+import { ICoinbase } from "./interfaces/ICoinbase.sol";
 import {
-    SCALE,
     STAKING,
     SHMONAD_VALIDATOR_DEACTIVATION_PERIOD,
     BPS_SCALE,
@@ -30,8 +37,10 @@ import {
     UNKNOWN_VAL_ADDRESS,
     LAST_VAL_ID,
     FIRST_VAL_ID,
-    COINBASE_SALT
+    COINBASE_SALT,
+    COINBASE_IMMUTABLE_ARGS_VERSION
 } from "./Constants.sol";
+import { StakeAllocationLib } from "./libraries/StakeAllocationLib.sol";
 
 /*
 WARNING: Validator ID vs. `block.coinbase` Addresses on Monad
@@ -73,12 +82,14 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
     //                    Admin Functions                 //
     // ================================================== //
 
-    // Queue up a deactivation
-    // NOTE: Takes 5 epochs to complete
+    // Queue up a deactivation.
+    // NOTE: SHMONAD_VALIDATOR_DEACTIVATION_PERIOD is a minimum. Final removal also waits for isolated crank work and
+    // all tracked and native pooled stake to clear; an unreadable native position defers cleanup.
     // NOTE: Deactivation immediately flags the validator as inactive for reward settlement, so any unpaid
     // rewards (including those earned earlier in the current epoch) are redirected to shMON yield.
     /// @custom:selector 0x8f289544
     function deactivateValidator(uint64 validatorId) external virtual onlyOwner {
+        _assertAllocationRoundIdle();
         _beginDeactivatingValidator(validatorId);
     }
 
@@ -88,6 +99,7 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
     /// Reverts if attempting to reuse sentinel addresses or if validator not fully removed.
     /// @custom:selector 0xb5965470
     function addValidator(uint64 validatorId, address coinbase) external virtual onlyOwner {
+        _assertAllocationRoundIdle();
         require(validatorId != UNKNOWN_VAL_ID, InvalidValidatorId(validatorId));
 
         // NOTE: We want to avoid scenarios where a validator has their own custom smart contract
@@ -99,14 +111,15 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
         _addValidator(validatorId, coinbase);
     }
 
-    /// @custom:selector 0xb5965470
+    /// @custom:selector 0x9fc758e1
     function addValidator(uint64 validatorId) external virtual onlyOwner returns (address coinbase) {
+        _assertAllocationRoundIdle();
         require(validatorId != UNKNOWN_VAL_ID, InvalidValidatorId(validatorId));
         coinbase = _deployOrGetCoinbaseContractAddress(validatorId);
         _addValidator(validatorId, coinbase);
     }
 
-    /// @notice Deploys and links a fresh Coinbase contract for an existing validator.
+    /// @notice Deploys and links a fresh coinbase proxy for an existing validator.
     /// @dev `nonReentrant` prevents the previous coinbase's `process()` callback from reentering
     /// while registry links are being migrated.
     /// @custom:selector 0x0c017712
@@ -117,19 +130,39 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
         onlyOwner
         returns (address newCoinbase)
     {
+        // Migration rewrites validator coinbase links used by the allocation pass; require an idle round onchain.
+        _assertAllocationRoundIdle();
         require(validatorId != UNKNOWN_VAL_ID, InvalidValidatorId(validatorId));
+        // Migration is only valid for validators already registered with ShMonad. Check this before CREATE2 so a
+        // mistaken Safe batch cannot deploy and reserve the deterministic coinbase for an unrelated validator id.
+        require(s_validatorIsActive[validatorId], ValidatorNotActive(validatorId));
         address _previousCoinbase = s_valCoinbases[validatorId];
+        require(_previousCoinbase != address(0), InvalidValidatorId(validatorId));
+        address _legacyCoinbase = _previousCoinbase.code.length > 0 ? _previousCoinbase : address(0);
 
-        // Get the new coinbase address
-        newCoinbase = _deployOrGetCoinbaseContractAddress(validatorId);
+        bool _configImported;
+        // Get the new coinbase address. On first deployment, initialization will best-effort migrate the legacy
+        // operational config while still defaulting auth to the current precompile value.
+        (newCoinbase, _configImported) = _deployOrGetCoinbaseContractAddress(validatorId, _legacyCoinbase);
 
         // Verify this is a net new deployment
         require(_previousCoinbase != newCoinbase, CoinbaseAlreadyDeployed(validatorId, newCoinbase));
         require(newCoinbase != address(0), ZeroAddress());
 
+        if (_legacyCoinbase != address(0)) {
+            if (_configImported) {
+                emit CoinbaseMigrationConfigImported(validatorId, _previousCoinbase, newCoinbase);
+            } else {
+                emit CoinbaseMigrationConfigImportFailed(validatorId, _previousCoinbase, newCoinbase);
+            }
+        }
+
         // Clear out any pending balances / rewards on the old contract, if it exists
         if (_previousCoinbase.code.length > 0 && _previousCoinbase.balance > 0) {
             _settleCoinbaseContract(validatorId, _previousCoinbase);
+            if (_previousCoinbase.balance > 0) {
+                emit CoinbaseMigrationResidualBalance(validatorId, _previousCoinbase, _previousCoinbase.balance);
+            }
         }
 
         // Unlink the previous coinbase address if it exists and then link the new one
@@ -157,6 +190,47 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
         s_admin.incentiveAlignmentPercentage = percentageInBps;
     }
 
+    /// @notice Updates the multiplier applied to non-staking revenue during stake allocation.
+    /// @dev The configured value is stored as a ray and clamped to the governance-approved [1x, 20x] range.
+    /// @param multiplierRay New non-staking revenue multiplier in ray precision.
+    /// @custom:selector 0xc1d470fc
+    function updateNonStakingRevenueMultiplierRay(uint256 multiplierRay) external virtual onlyOwner {
+        _assertAllocationRoundIdle();
+        require(
+            multiplierRay >= RAY && multiplierRay <= MAX_NON_STAKING_REVENUE_MULTIPLIER_RAY,
+            InvalidNonStakingRevenueMultiplier(multiplierRay, RAY, MAX_NON_STAKING_REVENUE_MULTIPLIER_RAY)
+        );
+
+        uint256 oldMultiplierRay = getNonStakingRevenueMultiplierRay();
+        s_stakeAllocationConfig.nonStakingRevenueMultiplierRay = multiplierRay.toUint128();
+        emit NonStakingRevenueMultiplierUpdated(oldMultiplierRay, multiplierRay);
+    }
+
+    /// @notice Updates the staking-yield deadband used during stake allocation.
+    /// @param deadbandBps New deadband in basis points of each validator's expected staking yield.
+    /// @custom:selector 0x122db637
+    function updateStakingYieldDeadbandBps(uint16 deadbandBps) external virtual onlyOwner {
+        _assertAllocationRoundIdle();
+        require(deadbandBps <= BPS_SCALE, InvalidStakingYieldDeadband(deadbandBps, BPS_SCALE));
+
+        uint16 oldDeadbandBps = s_stakeAllocationConfig.stakingYieldDeadbandBps;
+        s_stakeAllocationConfig.stakingYieldDeadbandBps = deadbandBps;
+        emit StakingYieldDeadbandUpdated(oldDeadbandBps, deadbandBps);
+    }
+
+    /// @notice Updates whether validator-attributed isolated rewards are included in the stake-allocation signal.
+    /// @dev This only changes the weighting signal used to route pooled stake. Actual pooled-versus-isolated reward
+    /// accounting remains split and unchanged.
+    /// @param include Whether to include isolated rewards in the signal used for pooled stake allocation.
+    /// @custom:selector 0xe5b790d1
+    function updateIncludeIsolatedRewardsInStakeAllocation(bool include) external virtual onlyOwner {
+        _assertAllocationRoundIdle();
+
+        bool oldInclude = s_stakeAllocationConfig.includeIsolatedRewardsInStakeAllocation;
+        s_stakeAllocationConfig.includeIsolatedRewardsInStakeAllocation = include;
+        emit IncludeIsolatedRewardsInStakeAllocationUpdated(oldInclude, include);
+    }
+
     /// @custom:selector 0x84aae4c9
     function setFrozenStatus(bool isFrozen) external virtual onlyOwner {
         globalEpochPtr_N(0).frozen = isFrozen;
@@ -165,6 +239,21 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
     /// @custom:selector 0xc2006eaa
     function setClosedStatus(bool isClosed) external virtual onlyOwner {
         globalEpochPtr_N(0).closed = isClosed;
+    }
+
+    /// @custom:selector 0x374eabf1
+    function upgradeCoinbaseBeaconImplementation(address newImplementation) external virtual onlyCodeUpgradeAuthority {
+        require(s_coinbaseBeacon != address(0), CoinbaseBeaconNotInitialized());
+        require(newImplementation.code.length > 0, InvalidCoinbaseImplementation(newImplementation));
+
+        address _beacon = s_coinbaseBeacon;
+        address _oldImplementation = UpgradeableBeacon(_beacon).implementation();
+        bytes32 _expectedSchema = _coinbaseImmutableArgsSchemaHash(_oldImplementation);
+        bytes32 _newSchema = _coinbaseImmutableArgsSchemaHash(newImplementation);
+        require(_newSchema == _expectedSchema, IncompatibleCoinbaseImplementation(newImplementation));
+        UpgradeableBeacon(_beacon).upgradeTo(newImplementation);
+
+        emit CoinbaseBeaconImplementationUpgraded(_beacon, _oldImplementation, newImplementation);
     }
 
     // ================================================== //
@@ -182,8 +271,12 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
         require(coinbase != address(0), InvalidValidatorId(validatorId));
         require(coinbase.code.length > 0, InvalidValidatorAddress(coinbase));
 
-        address authAddress = Coinbase(payable(coinbase)).AUTH_ADDRESS();
-        require(msg.sender == authAddress || msg.sender == owner(), OnlyCoinbaseAuth(validatorId, msg.sender));
+        // Preserve owner recovery without a precompile dependency, but authorize validators from live staking state.
+        if (msg.sender != owner()) {
+            (address authAddress,,,,,,,,,,,) =
+                STAKING.getValidator{ gas: STAKING_GAS_GET_VALIDATOR + STAKING_GAS_BUFFER }(validatorId);
+            require(msg.sender == authAddress, OnlyCoinbaseAuth(validatorId, msg.sender));
+        }
 
         _settleCoinbaseContract(validatorId, coinbase);
     }
@@ -199,14 +292,14 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
         require(coinbase.code.length > 0, InvalidValidatorAddress(coinbase));
 
         uint64 valId;
-        try Coinbase(payable(coinbase)).VAL_ID() returns (uint64 _valId) {
+        try ICoinbase(coinbase).VAL_ID() returns (uint64 _valId) {
             valId = _valId;
             require(valId != 0 && valId != UNKNOWN_VAL_ID, InvalidValidatorId(valId));
         } catch {
             revert InvalidValidatorAddress(coinbase);
         }
 
-        try Coinbase(payable(coinbase)).SHMONAD() returns (address shmonad) {
+        try ICoinbase(coinbase).SHMONAD() returns (address shmonad) {
             require(shmonad == address(this), InvalidValidatorAddress(coinbase));
         } catch {
             revert InvalidValidatorAddress(coinbase);
@@ -249,29 +342,39 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
         }
 
         // Disallow re-adding an active validator
-        if (s_validatorIsActive[validatorId]) revert ValidatorAlreadyAdded();
+        require(!s_validatorIsActive[validatorId], ValidatorAlreadyAdded());
 
         // If the coinbase is already linked:
         // - to a different validatorId: treat as already added
         // - to the same validatorId: treat as not fully removed
         uint64 _existingForCoinbase = s_valIdByCoinbase[coinbase];
-        if (_existingForCoinbase != 0) {
-            if (_existingForCoinbase == validatorId) revert ValidatorNotFullyRemoved();
-            revert ValidatorAlreadyAdded();
-        }
-
-        ++s_activeValidatorCount;
+        require(_existingForCoinbase == 0 || _existingForCoinbase != validatorId, ValidatorNotFullyRemoved());
+        require(_existingForCoinbase == 0, ValidatorAlreadyAdded());
 
         // Validator must be fully removed (which takes a min of SHMONAD_VALIDATOR_DEACTIVATION_PERIOD from when
         // deactivation is initiated) before they can be added again.
         for (uint256 i; i < EPOCHS_TRACKED; i++) {
-            if (s_validatorEpoch[validatorId][i].epoch != 0) revert ValidatorNotFullyRemoved();
+            require(s_validatorEpoch[validatorId][i].epoch == 0, ValidatorNotFullyRemoved());
         }
 
+        // Policy decision: isolated claimants must not be able to keep a validator in the crank sequence forever once
+        // all precompile-facing unwind work is done. Instead, registry reuse is what gets blocked until any residual
+        // isolated state for this validator id has been fully claimed out and can be safely reset.
+        _assertValidatorCanBeAdded(validatorId);
+        _prepareValidatorForReuse(validatorId);
+
+        ++s_activeValidatorCount;
+
         s_validatorIsActive[validatorId] = true;
-        s_validatorData[validatorId].isActive = true;
-        // Initialize the in-active-set flag based on the precompile's current view
-        s_validatorData[validatorId].inActiveSet_Current = _isValidatorInActiveSet(validatorId);
+        ValidatorDataStorage storage _validatorData = s_validatorData[validatorId];
+        _validatorData.isActive = true;
+        // Registration is the first native membership observation. Recording its epoch prevents the first crank from
+        // counting the same view again toward the two-observation deactivation policy.
+        (uint64 _monadEpoch, bool _inEpochDelayPeriod) = _getEpochInfo();
+        _validatorData.inActiveSet_Current = _isValidatorInActiveSet(validatorId, _inEpochDelayPeriod);
+        // There is no prior inactive observation at registration, regardless of the initial native view.
+        _validatorData.inActiveSet_Last = true;
+        _validatorData.activeSetObservationEpoch = _monadEpoch;
         _linkValidatorCoinbase(validatorId, coinbase);
 
         uint64 _currentEpoch = s_admin.internalEpoch;
@@ -300,7 +403,10 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
                 hasWithdrawal: false,
                 hasDeposit: false,
                 crankedInBoundaryPeriod: false,
-                wasCranked: true,
+                // Every real validator can receive escrow before native activation, so its onboarding bucket must run
+                // the normal crank after rotating to N(-1). This intentionally gives pending native activation no
+                // onboarding grace; the placeholder never owns validator rewards and keeps the initial skip.
+                wasCranked: validatorId == UNKNOWN_VAL_ID,
                 frozen: false,
                 closed: false,
                 targetStakeAmount: 0
@@ -385,7 +491,19 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
         return t_validatorActiveSetCheckValIdState;
     }
 
-    /// @notice Marks a validator as not in the active set and clears the transient cache.
+    /// @notice Checks native membership for a known epoch phase and caches the result in transient storage.
+    function _isValidatorInActiveSetTransient(uint64 valId, bool inEpochDelayPeriod) internal returns (bool) {
+        if (valId == UNKNOWN_VAL_ID) return true;
+        if (t_validatorActiveSetCheckValId != valId) {
+            bool _isActive = _isValidatorInActiveSet(valId, inEpochDelayPeriod);
+            t_validatorActiveSetCheckValId = valId;
+            t_validatorActiveSetCheckValIdState = _isActive;
+            return _isActive;
+        }
+        return t_validatorActiveSetCheckValIdState;
+    }
+
+    /// @notice Marks a validator inactive only after revalidating the cached native membership result.
     function _markValidatorNotInActiveSet(uint64 valId, uint256 detectionIndex) internal {
         bool _stillActive = s_validatorData[valId].inActiveSet_Current && _isValidatorInActiveSetTransient(valId);
         if (_stillActive) return;
@@ -408,7 +526,7 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
     function _completeDeactivatingValidator(uint64 validatorId) internal virtual {
         require(s_validatorIsActive[validatorId], ValidatorAlreadyDeactivated());
 
-        // validator deactivation queue takes 7 epochs
+        // Enforce the minimum queue delay before the StakeTracker residual-state guards can finalize removal.
         require(!s_validatorData[validatorId].isActive, ValidatorDeactivationNotQueued());
         require(
             s_admin.internalEpoch >= s_validatorData[validatorId].epoch + SHMONAD_VALIDATOR_DEACTIVATION_PERIOD,
@@ -426,10 +544,18 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
             delete s_validatorEpoch[validatorId][i];
             delete s_validatorRewards[validatorId][i];
             delete s_validatorPending[validatorId][i];
+            delete s_validatorAllocationRevenue[validatorId][i];
         }
 
         emit ValidatorDeactivated(validatorId);
     }
+
+    // Extension hooks for subclasses that need allocation or validator-reuse checks. Base registry paths are no-ops.
+    function _assertAllocationRoundIdle() internal view virtual { }
+
+    function _assertValidatorCanBeAdded(uint64 validatorId) internal view virtual { }
+
+    function _prepareValidatorForReuse(uint64 validatorId) internal virtual { }
 
     function _removeValidatorFromCrankSequence(uint64 validatorId) internal {
         uint64 _nextValidator = s_valLinkNext[validatorId];
@@ -454,8 +580,8 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
     /// @dev Establishes 1:1 link between `valId` and `coinbase`. Reverts if either already linked.
     /// Invariant after success: `s_valCoinbases[valId] == coinbase` and `s_validatorData[coinbase].id == valId`.
     function _linkValidatorCoinbase(uint64 valId, address coinbase) internal {
-        if (coinbase == address(0)) revert ZeroAddress();
-        if (s_valCoinbases[valId] != address(0) || s_valIdByCoinbase[coinbase] > 0) revert ValidatorAlreadyAdded();
+        require(coinbase != address(0), ZeroAddress());
+        require(s_valCoinbases[valId] == address(0) && s_valIdByCoinbase[coinbase] == 0, ValidatorAlreadyAdded());
 
         s_valCoinbases[valId] = coinbase;
         s_valIdByCoinbase[coinbase] = valId;
@@ -498,43 +624,73 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
         return keccak256(abi.encodePacked(COINBASE_SALT, validatorId));
     }
 
-    function _predictCreate2Address(bytes32 salt, bytes32 initCodeHash) internal view returns (address predicted) {
-        // address = keccak256(0xff ++ deployer ++ salt ++ keccak256(init_code))[12:]
-        predicted =
-            address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, initCodeHash)))));
-    }
-
-    function _coinbaseInitCode(uint64 validatorId) internal pure returns (bytes memory) {
-        return abi.encodePacked(type(Coinbase).creationCode, abi.encode(validatorId));
-    }
-
-    function _coinbaseInitCodeHash(uint64 validatorId) internal pure returns (bytes32) {
-        return keccak256(_coinbaseInitCode(validatorId));
+    function _coinbaseImmutableArgs(uint64 validatorId) internal view returns (bytes memory) {
+        return abi.encodePacked(COINBASE_IMMUTABLE_ARGS_VERSION, validatorId, address(this));
     }
 
     function _predictCoinbaseAddress(uint64 validatorId) internal view returns (address) {
-        return _predictCreate2Address(_coinbaseSalt(validatorId), _coinbaseInitCodeHash(validatorId));
+        require(s_coinbaseBeacon != address(0), CoinbaseBeaconNotInitialized());
+        return LibClone.predictDeterministicAddressERC1967BeaconProxy(
+            s_coinbaseBeacon, _coinbaseImmutableArgs(validatorId), _coinbaseSalt(validatorId), address(this)
+        );
     }
 
     function _deployOrGetCoinbaseContractAddress(uint64 validatorId) internal returns (address coinbase) {
+        (coinbase,) = _deployOrGetCoinbaseContractAddress(validatorId, address(0));
+    }
+
+    function _deployOrGetCoinbaseContractAddress(
+        uint64 validatorId,
+        address legacyCoinbase
+    )
+        internal
+        returns (address coinbase, bool importedLegacyConfig)
+    {
+        require(s_coinbaseBeacon != address(0), CoinbaseBeaconNotInitialized());
         bytes32 salt = _coinbaseSalt(validatorId);
-        bytes memory creationCode = _coinbaseInitCode(validatorId);
-        address predicted = _predictCoinbaseAddress(validatorId);
-        if (predicted.code.length == 0) {
-            address deployed;
-            assembly ("memory-safe") {
-                deployed := create2(0, add(creationCode, 0x20), mload(creationCode), salt)
-            }
-            coinbase = deployed;
-            require(coinbase != address(0), Create2Failed());
+        (bool alreadyDeployed, address instance) = LibClone.createDeterministicERC1967BeaconProxy(
+            s_coinbaseBeacon, _coinbaseImmutableArgs(validatorId), salt
+        );
+        coinbase = instance;
+        require(coinbase != address(0), Create2Failed());
+
+        if (!alreadyDeployed) {
+            importedLegacyConfig = ICoinbase(coinbase).initialize(validatorId, legacyCoinbase);
         } else {
-            coinbase = predicted;
+            importedLegacyConfig =
+                CoinbaseUpgradeable(payable(coinbase)).resetForValidatorReuse(validatorId, legacyCoinbase);
         }
+    }
+
+    function _coinbaseImmutableArgsSchemaHash(address implementation) internal view returns (bytes32 schemaHash) {
+        (bool success, bytes memory data) = implementation.staticcall(
+            abi.encodeWithSelector(CoinbaseUpgradeable.coinbaseImmutableArgsSchemaHash.selector)
+        );
+        require(success && data.length == 32, IncompatibleCoinbaseImplementation(implementation));
+        schemaHash = abi.decode(data, (bytes32));
+    }
+
+    function __CoinbaseBeacon_init() internal onlyInitializing {
+        require(s_coinbaseBeacon == address(0), CoinbaseBeaconAlreadyInitialized());
+        address implementation = address(new CoinbaseUpgradeable());
+        s_coinbaseBeacon = address(new UpgradeableBeacon(implementation, address(this)));
+        emit CoinbaseBeaconInitialized(s_coinbaseBeacon, implementation);
     }
 
     // ================================================== //
     //                   View Functions                   //
     // ================================================== //
+
+    /// @custom:selector 0xd02611a5
+    function getCoinbaseBeacon() external view returns (address beacon) {
+        beacon = s_coinbaseBeacon;
+    }
+
+    /// @custom:selector 0xd77309a0
+    function getCoinbaseBeaconImplementation() external view returns (address implementation) {
+        if (s_coinbaseBeacon == address(0)) return address(0);
+        implementation = UpgradeableBeacon(s_coinbaseBeacon).implementation();
+    }
 
     /// @notice Returns the deterministic Coinbase address for a validator without deploying it.
     /// @dev Reverts for invalid placeholders to mirror addValidator checks.
@@ -582,10 +738,6 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
 
     /// @custom:selector 0xc84fef9f
     function getValidatorIdForCoinbase(address coinbase) external view returns (uint256) {
-        return s_valIdByCoinbase[coinbase];
-    }
-
-    function _validatorIdForCoinbase(address coinbase) internal view override returns (uint64) {
         return s_valIdByCoinbase[coinbase];
     }
 
@@ -683,6 +835,51 @@ abstract contract ValidatorRegistry is FastLaneERC4626 {
         PendingBoost memory _last = validatorRewardsPtr_N(-1, validatorId);
         PendingBoost memory _current = validatorRewardsPtr_N(0, validatorId);
         return (_last.rewardsPayable, _last.earnedRevenue, _current.rewardsPayable, _current.earnedRevenue);
+    }
+
+    /// @notice Returns the split allocation signal for a validator and epoch pointer.
+    /// @dev These buckets are additive to legacy `earnedRevenue`; they only drive weighted stake allocation and
+    /// turnover routing, while legacy accounting continues to read the aggregate revenue fields. When
+    /// `getIncludeIsolatedRewardsInStakeAllocation()` is enabled, validator-attributed isolated rewards are included
+    /// in this signal even though pooled and isolated accounting remain separate elsewhere.
+    /// @param validatorId Validator to inspect.
+    /// @param epochPointer Epoch selector: -2=LastLast, -1=Last, 0=Current, 1=Next (others wrap modulo tracking).
+    /// @return stakingYield Stake-allocation staking-yield signal attributed to the validator for the selected epoch.
+    /// @return nonStakingRevenue Stake-allocation MEV / boost / donation signal attributed to the validator.
+    /// @custom:selector 0x39c4322a
+    function getValidatorAllocationRevenue(
+        uint64 validatorId,
+        int256 epochPointer
+    )
+        external
+        view
+        returns (uint120 stakingYield, uint120 nonStakingRevenue)
+    {
+        AllocationRevenue memory revenue = validatorAllocationRevenuePtr_N(epochPointer, validatorId);
+        return (revenue.stakingYield, revenue.nonStakingRevenue);
+    }
+
+    /// @notice Returns the configured multiplier for non-staking revenue.
+    /// @dev A zero storage value means the contract is using the default launch multiplier.
+    /// @return multiplierRay Non-staking revenue multiplier in ray precision.
+    /// @custom:selector 0x98aba375
+    function getNonStakingRevenueMultiplierRay() public view returns (uint256 multiplierRay) {
+        return StakeAllocationLib.defaultedNonStakingRevenueMultiplierRay(s_stakeAllocationConfig);
+    }
+
+    /// @notice Returns the configured staking-yield deadband for allocation scoring.
+    /// @return deadbandBps Basis points of expected staking yield filtered from each validator's staking-yield signal.
+    /// @custom:selector 0x38441898
+    function getStakingYieldDeadbandBps() public view returns (uint16 deadbandBps) {
+        return s_stakeAllocationConfig.stakingYieldDeadbandBps;
+    }
+
+    /// @notice Returns whether validator-attributed isolated rewards are included in stake-allocation signal buckets.
+    /// @return include Whether the weighted allocation signal uses pooled-only rewards (`false`) or pooled+isolated
+    /// validator-attributed rewards (`true`).
+    /// @custom:selector 0x4fd80af9
+    function getIncludeIsolatedRewardsInStakeAllocation() public view returns (bool include) {
+        return s_stakeAllocationConfig.includeIsolatedRewardsInStakeAllocation;
     }
 
     /// @notice Returns crank linked-list neighbors for a validator (previous, next).

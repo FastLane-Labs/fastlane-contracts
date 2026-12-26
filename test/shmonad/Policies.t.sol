@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity >=0.8.28 <0.9.0;
 
-import {Test} from "forge-std/Test.sol";
 import {ShMonad} from "../../src/shmonad/ShMonad.sol";
 import {ShMonadEvents} from "../../src/shmonad/Events.sol";
 import {Policies, CommittedData, TopUpData, TopUpSettings} from "../../src/shmonad/Policies.sol";
-import {AddressHub} from "../../src/common/AddressHub.sol";
-import {BaseTest} from "../base/BaseTest.t.sol";
+import { ShMonadEpochTest } from "../base/ShMonadTestHelpers.t.sol";
 import {IERC4626Custom} from "../../src/shmonad/interfaces/IERC4626Custom.sol";
 import {ShMonadErrors} from "../../src/shmonad/Errors.sol";
 import {Policy} from "../../src/shmonad/Types.sol";
 import {UncommitApproval} from "../../src/shmonad/Types.sol";
 import {MIN_TOP_UP_PERIOD_BLOCKS} from "../../src/shmonad/Constants.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
-import { TestShMonad } from "../base/helpers/TestShMonad.sol";
 
-contract PoliciesTest is BaseTest, ShMonadEvents {
+contract PoliciesTest is ShMonadEpochTest, ShMonadEvents {
     address public alice;
     address public bob;
     address public charlie;
@@ -49,22 +46,6 @@ contract PoliciesTest is BaseTest, ShMonadEvents {
         vm.stopPrank();
 
         _advanceEpochAndCrank();
-    }
-
-    function _advanceEpochAndCrank() internal {
-        vm.roll(block.number + 50_000);
-        staking.harnessSyscallOnEpochChange(false);
-        if (!useLocalMode) {
-            uint64 internalEpochBefore = shmonad.getInternalEpoch();
-            for (uint256 i = 0; i < 4; i++) {
-                TestShMonad(payable(address(shmonad))).harnessCrankGlobalOnly();
-                if (shmonad.getInternalEpoch() > internalEpochBefore) {
-                    return;
-                }
-            }
-            revert("fork: crank did not advance internal epoch");
-        }
-        while (!shmonad.crank()) {}
     }
 
     function _sharesFromUnderlyingNoDeductCeil(uint256 assets) internal view returns (uint256 shares) {
@@ -1162,18 +1143,21 @@ contract PoliciesTest is BaseTest, ShMonadEvents {
         shmonad.addPolicyAgent(policyID, deployer);
 
         // Scenario params
-        uint256 c0 = 3 ether; // initial committed
-        uint256 uncommitReq = 2 ether; // move to uncommitting
-        uint256 spend = 2 ether; // to spend
+        uint256 c0 = 3 ether; // initial deposit in underlying assets
 
         // Alice balances
         vm.startPrank(alice);
-        shmonad.depositAndCommit{ value: c0 }(policyID, alice, type(uint256).max);
+        uint256 committedBeforeUncommit = shmonad.depositAndCommit{ value: c0 }(policyID, alice, type(uint256).max);
+        assertGt(committedBeforeUncommit, 0, "precondition: committed shares minted");
+        uint256 uncommitReq = committedBeforeUncommit > 1 ? committedBeforeUncommit / 2 : committedBeforeUncommit;
         shmonad.requestUncommit(policyID, uncommitReq, 0);
         vm.stopPrank();
 
         uint256 uncommittingBefore = shmonad.balanceOfUncommitting(policyID, alice);
         uint256 committedBeforeSpend = shmonad.balanceOfCommitted(policyID, alice);
+        uint256 spend = committedBeforeSpend + 1; // force a small shortfall sourced from uncommitting
+        assertGt(uncommittingBefore, 0, "precondition: uncommitting balance available");
+        assertLe(spend, committedBeforeSpend + uncommittingBefore, "precondition: spend covered by committed+uncommitting");
         uint256 aliceUncommittedBefore = shmonad.balanceOf(alice);
         uint256 bobUncommittedBefore = shmonad.balanceOf(bob);
 
@@ -2183,7 +2167,7 @@ contract PoliciesTest is BaseTest, ShMonadEvents {
         assertEq(shmonad.balanceOf(alice), totalShares, "Alice should have all her balance back");
     }
 
-    function test_Policies_POC_minCommittedNotMaintained() public {       
+    function test_Policies_agentTransferToUncommitted_topsUpMinCommitted() public {
         // Charlie creates policy and remains the controlling agent
         vm.prank(charlie);
         uint64 policyID = shmonad.createPolicy(ESCROW);
@@ -2201,7 +2185,7 @@ contract PoliciesTest is BaseTest, ShMonadEvents {
         uint256 uncommittedBefore = shmonad.balanceOf(alice);
         assertEq(uncommittedBefore, mintedShares - initialCommit, "precondition: uncommitted balance mismatch");
 
-        // Alice enables auto top-up with a minimum commited of 5 shMON and generous cap
+        // Alice enables auto top-up with a minimum committed of 5 shMON and generous cap
         uint256 minCommitted = 5 ether;
         vm.prank(alice);
         shmonad.setMinCommittedBalance(

@@ -2,12 +2,34 @@
 pragma solidity >=0.8.28 <0.9.0;
 
 import { FixedPointMathLib as Math } from "@solady/utils/FixedPointMathLib.sol";
+import { SafeCastLib } from "@solady/utils/SafeCastLib.sol";
 
-import { CashFlows, PendingBoost, Epoch, StakingEscrow, WorkingCapital, ValidatorData, Revenue } from "../Types.sol";
-import { MIN_VALIDATOR_DEPOSIT, DUST_THRESHOLD } from "../Constants.sol";
+import {
+    CashFlows,
+    Epoch,
+    StakingEscrow,
+    WorkingCapital,
+    AllocationRevenue,
+    StakeAllocationConfig,
+    AllocationTotals,
+    IsolatedValidatorState
+} from "../Types.sol";
+import { BPS_SCALE, DUST_THRESHOLD, DEFAULT_NON_STAKING_REVENUE_MULTIPLIER_RAY, RAY } from "../Constants.sol";
 
 library StakeAllocationLib {
     using Math for uint256;
+    using SafeCastLib for uint256;
+
+    struct AllocationScoring {
+        uint256 totalPooledTargetStake;
+        uint256 totalOverallocatedStake;
+        uint256 totalAllocationSignalStake;
+        uint256 totalAdjustedWeightedRevenue;
+        uint256 validatorSignalStake;
+        uint256 nonStakingRevenueMultiplierRay;
+        uint256 stakingYieldDeadbandBps;
+        bool useAdjustedScoring;
+    }
 
     /// @dev Average of two unsigned integers.
     function _avg(uint256 a, uint256 b) private pure returns (uint256) {
@@ -19,36 +41,181 @@ library StakeAllocationLib {
         return a > b ? a - b : 0;
     }
 
+    function defaultedNonStakingRevenueMultiplierRay(StakeAllocationConfig memory config)
+        internal
+        pure
+        returns (uint256 multiplierRay)
+    {
+        multiplierRay = config.nonStakingRevenueMultiplierRay;
+        return multiplierRay == 0 ? DEFAULT_NON_STAKING_REVENUE_MULTIPLIER_RAY : multiplierRay;
+    }
+
+    function allocationSignalAmount(
+        StakeAllocationConfig memory config,
+        uint256 pooledAmount,
+        uint256 isolatedAmount
+    )
+        internal
+        pure
+        returns (uint120)
+    {
+        return
+            (config.includeIsolatedRewardsInStakeAllocation ? pooledAmount + isolatedAmount : pooledAmount).toUint120();
+    }
+
+    function allocationSignalStake(
+        uint256 pooledTargetStake,
+        IsolatedValidatorState memory isolatedState,
+        StakeAllocationConfig memory config
+    )
+        internal
+        pure
+        returns (uint256 signalStake)
+    {
+        signalStake = pooledTargetStake;
+        if (config.includeIsolatedRewardsInStakeAllocation) {
+            // Snapshot state remains fixed until the validator's end-of-crank roll, so the validator numerator stays
+            // consistent with the global denominator even if live isolated stake activates or exits in between.
+            signalStake += isolatedState.snapshotIsolatedStake;
+        }
+    }
+
+    function buildAllocationScoring(
+        AllocationTotals memory totals,
+        uint256 validatorSignalStake,
+        uint256 nonStakingRevenueMultiplierRay,
+        uint256 stakingYieldDeadbandBps,
+        bool useAdjustedScoring
+    )
+        internal
+        pure
+        returns (AllocationScoring memory scoring)
+    {
+        scoring = AllocationScoring({
+            totalPooledTargetStake: totals.totalPooledTargetStake,
+            totalOverallocatedStake: totals.totalOverallocatedStake,
+            totalAllocationSignalStake: totals.totalAllocationSignalStake,
+            totalAdjustedWeightedRevenue: totals.totalAdjustedWeightedRevenue,
+            validatorSignalStake: validatorSignalStake,
+            nonStakingRevenueMultiplierRay: nonStakingRevenueMultiplierRay,
+            stakingYieldDeadbandBps: stakingYieldDeadbandBps,
+            useAdjustedScoring: useAdjustedScoring
+        });
+    }
+
+    /// @dev Weighted revenue signal: `Wi = Yi + m * Ri`, using the same two-epoch smoothing window as legacy
+    /// allocation.
+    function getSmoothedWeightedRevenue(
+        AllocationRevenue memory revenue_LastLast,
+        AllocationRevenue memory revenue_Last,
+        uint256 nonStakingRevenueMultiplierRay
+    )
+        internal
+        pure
+        returns (uint256 weightedRevenue)
+    {
+        uint256 stakingYield = _avg(revenue_Last.stakingYield, revenue_LastLast.stakingYield);
+        uint256 nonStakingRevenue = _avg(revenue_Last.nonStakingRevenue, revenue_LastLast.nonStakingRevenue);
+        weightedRevenue = stakingYield + Math.mulDiv(nonStakingRevenue, nonStakingRevenueMultiplierRay, RAY);
+    }
+
+    function _adjustedStakingYield(
+        AllocationRevenue memory globalRevenue_LastLast,
+        AllocationRevenue memory globalRevenue_Last,
+        AllocationRevenue memory validatorRevenue_LastLast,
+        AllocationRevenue memory validatorRevenue_Last,
+        AllocationScoring memory scoring
+    )
+        private
+        pure
+        returns (uint256 adjustedYield)
+    {
+        adjustedYield = _avg(validatorRevenue_Last.stakingYield, validatorRevenue_LastLast.stakingYield);
+        if (adjustedYield == 0 || scoring.totalAllocationSignalStake == 0 || scoring.validatorSignalStake == 0) {
+            return adjustedYield;
+        }
+
+        uint256 globalStakingYield = _avg(globalRevenue_Last.stakingYield, globalRevenue_LastLast.stakingYield);
+        uint256 expectedYield =
+            Math.mulDiv(globalStakingYield, scoring.validatorSignalStake, scoring.totalAllocationSignalStake);
+        uint256 floor = Math.mulDiv(expectedYield, scoring.stakingYieldDeadbandBps, BPS_SCALE);
+        return _saturatingSub(adjustedYield, floor);
+    }
+
+    function getSmoothedAllocationWeightedRevenue(
+        AllocationRevenue memory globalRevenue_LastLast,
+        AllocationRevenue memory globalRevenue_Last,
+        AllocationRevenue memory validatorRevenue_LastLast,
+        AllocationRevenue memory validatorRevenue_Last,
+        AllocationScoring memory scoring
+    )
+        internal
+        pure
+        returns (uint256 weightedRevenue)
+    {
+        if (scoring.useAdjustedScoring) {
+            // Filter most stake-proportional staking yield while leaving commission/outperformance above the floor.
+            uint256 stakingYield = _adjustedStakingYield(
+                globalRevenue_LastLast, globalRevenue_Last, validatorRevenue_LastLast, validatorRevenue_Last, scoring
+            );
+            uint256 nonStakingRevenue =
+                _avg(validatorRevenue_Last.nonStakingRevenue, validatorRevenue_LastLast.nonStakingRevenue);
+            return stakingYield + Math.mulDiv(nonStakingRevenue, scoring.nonStakingRevenueMultiplierRay, RAY);
+        }
+
+        return getSmoothedWeightedRevenue(
+            validatorRevenue_LastLast, validatorRevenue_Last, scoring.nonStakingRevenueMultiplierRay
+        );
+    }
+
+    /// @dev Returns max(0, currentStake - idealWeightedStake) for turnover routing.
+    /// If a validator has pooled stake but zero weighted revenue, we treat its full stake as overallocated so the
+    /// active-set denominator still captures stake that should rotate away from zero-signal validators.
+    function calculateOverallocatedStake(
+        Epoch memory validatorEpoch_Last,
+        AllocationRevenue memory globalRevenue_LastLast,
+        AllocationRevenue memory globalRevenue_Last,
+        AllocationRevenue memory validatorRevenue_LastLast,
+        AllocationRevenue memory validatorRevenue_Last,
+        AllocationScoring memory scoring
+    )
+        internal
+        pure
+        returns (uint256 overallocatedStake)
+    {
+        if (validatorEpoch_Last.targetStakeAmount == 0 || scoring.totalPooledTargetStake == 0) return 0;
+
+        if (scoring.totalAdjustedWeightedRevenue == 0) return 0;
+
+        uint256 smoothedValidatorWeightedRevenue = getSmoothedAllocationWeightedRevenue(
+            globalRevenue_LastLast, globalRevenue_Last, validatorRevenue_LastLast, validatorRevenue_Last, scoring
+        );
+        if (smoothedValidatorWeightedRevenue == 0) return uint256(validatorEpoch_Last.targetStakeAmount);
+
+        uint256 idealWeightedStake = Math.mulDiv(
+            scoring.totalPooledTargetStake, smoothedValidatorWeightedRevenue, scoring.totalAdjustedWeightedRevenue
+        );
+        return _saturatingSub(validatorEpoch_Last.targetStakeAmount, idealWeightedStake);
+    }
+
     /// @notice Computes a validator's stake delta for the current epoch.
     /// @dev Combines:
-    ///  (1) cash-flow driven increases proportional to smoothed earned revenue share,
-    ///  (2) cash-flow driven decreases proportional to available-to-unstake capacity,
-    ///  (3) withdrawal dust/rounding protections.
-    /// Global has been cranked already when this runs; use Last/LastLast epochs accordingly.
-    /// @param globalCashFlows_Last Global cash flows for last epoch.
-    /// @param globalRevenue_LastLast Global revenue from two epochs ago (for smoothing).
-    /// @param globalRevenue_Last Global revenue from last epoch (for smoothing).
-    /// @param validatorRewards_LastLast Validator rewards from two epochs ago (for smoothing).
-    /// @param validatorRewards_Last Validator rewards from last epoch (for smoothing).
-    /// @param validatorEpoch_Last Validator's last completed epoch view (target stake reference).
-    /// @param validatorAmountAvailableToUnstake Per-validator liquid amount available to unstake now.
-    /// @param globalAmountAvailableToUnstake Global liquid amount available to unstake now.
-    /// @return targetValidatorStake New validator target stake for current epoch window.
-    /// @return netAmount Absolute delta magnitude (increase or decrease).
-    /// @return isWithdrawal True when delta is a decrease (unstake), false when increase (stake).
-    /// @return stakeAllocationIncrease The gross unstakeed to queue to stake before netting against
-    /// stakeAllocationDecrease
-    /// @return stakeAllocationDecrease The gross staked assets to queue for unstake before netting against
-    /// stakeAllocationIncrease
+    ///  (1) cash-flow driven increases proportional to smoothed weighted revenue share,
+    ///  (2) non-turnover decreases proportional to available-to-unstake capacity,
+    ///  (3) turnover decreases proportional to over-allocation vs weighted revenue share.
+    /// `stakeAllocationDecrease` is the gross requested decrease, while `turnoverAllocationDecrease` is the gross
+    /// subset that came from turnover routing. Both remain unnetted so replaced instructions can be restored exactly.
     function calculateValidatorEpochStakeDelta(
         CashFlows memory globalCashFlows_Last,
-        Revenue memory globalRevenue_LastLast,
-        Revenue memory globalRevenue_Last,
-        PendingBoost memory validatorRewards_LastLast,
-        PendingBoost memory validatorRewards_Last,
+        uint120 turnoverQueueForUnstake_Last,
+        AllocationRevenue memory globalRevenue_LastLast,
+        AllocationRevenue memory globalRevenue_Last,
+        AllocationRevenue memory validatorRevenue_LastLast,
+        AllocationRevenue memory validatorRevenue_Last,
         Epoch memory validatorEpoch_Last,
         uint256 validatorAmountAvailableToUnstake,
-        uint256 globalAmountAvailableToUnstake
+        uint256 globalAmountAvailableToUnstake,
+        AllocationScoring memory scoring
     )
         internal
         pure
@@ -57,45 +224,63 @@ library StakeAllocationLib {
             uint128 netAmount,
             bool isWithdrawal,
             uint256 stakeAllocationIncrease,
-            uint256 stakeAllocationDecrease
+            uint256 stakeAllocationDecrease,
+            uint256 turnoverAllocationDecrease
         )
     {
-        // NOTE: Global has been cranked already. Validator is in the process of being cranked
-        // but the validator storage has not yet been shifted forwards. Therefore,
-        // Global_LastLast corresponds with Validator_Last
+        uint256 smoothedValidatorWeightedRevenue =
+            getSmoothedAllocationWeightedRevenue(
+                globalRevenue_LastLast, globalRevenue_Last, validatorRevenue_LastLast, validatorRevenue_Last, scoring
+            );
+        uint256 smoothedGlobalWeightedRevenue = scoring.totalAdjustedWeightedRevenue;
 
-        // CASH FLOW HANDLING PORTION OF DELTA STAKE
-        {
-            uint256 _smoothedValidatorRevenue =
-                _avg(validatorRewards_Last.earnedRevenue, validatorRewards_LastLast.earnedRevenue);
-            uint256 _smoothedGlobalRevenue =
-                _avg(globalRevenue_Last.earnedRevenue, globalRevenue_LastLast.earnedRevenue);
+        if (
+            smoothedValidatorWeightedRevenue > DUST_THRESHOLD && globalCashFlows_Last.queueToStake > DUST_THRESHOLD
+                && smoothedGlobalWeightedRevenue > 0
+        ) {
+            // Stake inflows still divide the aggregate stake queue, but the split now uses the weighted signal rather
+            // than legacy earnedRevenue alone.
+            stakeAllocationIncrease =
+                globalCashFlows_Last.queueToStake * smoothedValidatorWeightedRevenue / smoothedGlobalWeightedRevenue;
+        }
 
-            if (
-                _smoothedValidatorRevenue > DUST_THRESHOLD && globalCashFlows_Last.queueToStake > DUST_THRESHOLD
-                    && _smoothedGlobalRevenue > 0
-            ) {
-                // Rounds down to avoid over-staking beyond available queueToStake
-                stakeAllocationIncrease =
-                    globalCashFlows_Last.queueToStake * _smoothedValidatorRevenue / _smoothedGlobalRevenue;
-            }
+        uint256 nonTurnoverQueueForUnstake =
+            _saturatingSub(globalCashFlows_Last.queueForUnstake, turnoverQueueForUnstake_Last);
+        if (
+            nonTurnoverQueueForUnstake > DUST_THRESHOLD && globalAmountAvailableToUnstake > 0
+                && validatorAmountAvailableToUnstake > 0
+        ) {
+            // User / liability / pool-replenishment withdrawals remain stake-proportional.
+            stakeAllocationDecrease = nonTurnoverQueueForUnstake.mulDivUp(
+                validatorAmountAvailableToUnstake, globalAmountAvailableToUnstake
+            );
+        }
 
-            if (
-                globalCashFlows_Last.queueForUnstake > DUST_THRESHOLD && globalAmountAvailableToUnstake > 0
-                    && validatorAmountAvailableToUnstake > 0
-            ) {
-                // Rounds up to avoid any shortfall in meeting total unstake requests
-                stakeAllocationDecrease = uint256(globalCashFlows_Last.queueForUnstake).mulDivUp(
-                    validatorAmountAvailableToUnstake, globalAmountAvailableToUnstake
-                );
+        if (
+            turnoverQueueForUnstake_Last > DUST_THRESHOLD && scoring.totalOverallocatedStake > 0
+                && scoring.totalPooledTargetStake > 0 && smoothedGlobalWeightedRevenue > 0
+        ) {
+            uint256 remainingDecreaseCapacity = validatorEpoch_Last.targetStakeAmount > stakeAllocationDecrease
+                ? uint256(validatorEpoch_Last.targetStakeAmount) - stakeAllocationDecrease
+                : 0;
 
-                // NOTE: If the calculated decrease would leave less than the min deposit, we'll unstake
-                // the entire amount, but we detect this later on so that we can re-queue to stake any
-                // adjusted amounts.
+            // Only the turnover slice is routed by overallocation versus ideal weighted stake.
+            uint256 overallocatedStake = calculateOverallocatedStake(
+                validatorEpoch_Last,
+                globalRevenue_LastLast,
+                globalRevenue_Last,
+                validatorRevenue_LastLast,
+                validatorRevenue_Last,
+                scoring
+            );
+            if (overallocatedStake > 0 && remainingDecreaseCapacity > 0) {
+                turnoverAllocationDecrease =
+                    uint256(turnoverQueueForUnstake_Last).mulDivUp(overallocatedStake, scoring.totalOverallocatedStake);
+                turnoverAllocationDecrease = Math.min(turnoverAllocationDecrease, remainingDecreaseCapacity);
+                stakeAllocationDecrease += turnoverAllocationDecrease;
             }
         }
 
-        // Calculate the maximum available to be unstaked
         if (stakeAllocationIncrease > stakeAllocationDecrease) {
             netAmount = uint128(stakeAllocationIncrease - stakeAllocationDecrease);
             targetValidatorStake = validatorEpoch_Last.targetStakeAmount + netAmount;
@@ -106,7 +291,14 @@ library StakeAllocationLib {
             isWithdrawal = true;
         }
 
-        return (targetValidatorStake, netAmount, isWithdrawal, stakeAllocationIncrease, stakeAllocationDecrease);
+        return (
+            targetValidatorStake,
+            netAmount,
+            isWithdrawal,
+            stakeAllocationIncrease,
+            stakeAllocationDecrease,
+            turnoverAllocationDecrease
+        );
     }
 
     /// @notice Returns per-validator amount that is was eligible to unstake at the end of last epoch.

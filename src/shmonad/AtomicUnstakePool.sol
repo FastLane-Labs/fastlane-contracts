@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity >=0.8.28 <0.9.0;
 
-import { SafeTransferLib } from "@solady/utils/SafeTransferLib.sol";
-import { SafeCastLib } from "@solady/utils/SafeCastLib.sol";
 import { FixedPointMathLib as Math } from "@solady/utils/FixedPointMathLib.sol";
 
 import { StakeTracker } from "./StakeTracker.sol";
-import { FeeParams, AtomicCapital } from "./Types.sol";
+import { FeeParams } from "./Types.sol";
 import {
     RAY,
     DEFAULT_Y_INTERCEPT_RAY,
@@ -19,11 +17,6 @@ import { FeeLib } from "./libraries/FeeLib.sol";
 
 /// @notice See `FeeLib` for the detailed affine-in-utilization fee derivation and solver docs.
 abstract contract AtomicUnstakePool is StakeTracker {
-    using SafeTransferLib for address;
-    using SafeCastLib for uint256;
-    using Math for uint256;
-    using FeeLib for uint256;
-
     function __AtomicUnstakePool_init() internal {
         FeeParams memory _feeParams = s_feeParams;
 
@@ -252,7 +245,6 @@ abstract contract AtomicUnstakePool is StakeTracker {
     // ================================================== //
 
     function _getTargetLiquidity() internal view returns (uint128 targetLiquidity) {
-        // Calculate target liquidity as a percentage of total assets
         targetLiquidity = s_atomicAssets.allocatedAmount;
     }
 }

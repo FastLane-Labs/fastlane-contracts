@@ -13,23 +13,25 @@ uint256 constant MAX_EXTERNAL_REWARD = 1_000_000 * 1e18; // Precompile upper bou
 uint256 constant VALIDATOR_CRANK_LIMIT = 1_500_000; // Stop loops when gasleft() drops below this
 
 address constant NATIVE_TOKEN = address(0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE);
+// System-only accounting address for owner commission. No private key is assumed to exist for this address;
+// balances are realized via `claimOwnerCommissionAsShares()`, not by direct token transfers.
 address constant OWNER_COMMISSION_ACCOUNT = address(0x1111111111111111111111111111111111111111);
 
 // Deterministic deployment salt namespace for Coinbase contracts
-uint256 constant COINBASE_PROCESS_GAS_LIMIT = 175_000;
+uint256 constant COINBASE_PROCESS_GAS_LIMIT = 250_000;
 uint256 constant COINBASE_HANDLE_MEV_GAS_LIMIT = 75_000;
 bytes32 constant COINBASE_SALT = keccak256("SHMONAD_COINBASE");
+uint8 constant COINBASE_IMMUTABLE_ARGS_VERSION = 1; // Version byte packed into CWIA coinbase proxy args
 uint256 constant TRANSFER_GAS_LIMIT = 50_000; // gas headroom for multisig recipient support
 
-// Monad staking precompile gas guidance (docs.monad.xyz) + adjustable buffer for mocks/in-flight gas bumps
+// Keep base gas values in sync with Monad's staking precompile docs. Calls add STAKING_GAS_BUFFER.
 uint256 constant STAKING_GAS_BUFFER = 10_000;
 uint256 constant STAKING_GAS_CLAIM_REWARDS = 155_375;
-uint256 constant STAKING_GAS_EXTERNAL_REWARD = 62_300;
+uint256 constant STAKING_GAS_EXTERNAL_REWARD = 66_575;
 uint256 constant STAKING_GAS_DELEGATE = 260_850;
 uint256 constant STAKING_GAS_UNDELEGATE = 147_750;
 uint256 constant STAKING_GAS_WITHDRAW = 68_675;
 uint256 constant STAKING_GAS_GET_WITHDRAWAL_REQUEST = 24_300;
-uint256 constant STAKING_GAS_GET_DELEGATOR = 184_900;
 uint256 constant STAKING_GAS_GET_VALIDATOR = 97_200;
 uint256 constant STAKING_GAS_PROPOSER_VAL_ID = 100;
 
@@ -44,16 +46,22 @@ bytes32 constant PERMIT_TYPEHASH =
 uint256 constant ZERO = 0;
 uint16 constant BPS_SCALE = 10_000; // Still used for percentage weights/targets outside fee curve math
 uint256 constant MIN_VALIDATOR_DEPOSIT = 1e18; // Min amount to do a validator deposit
-uint256 constant STAKE_ITERATION_MIN_GAS = 100_000; // Min gas for 1 stake iteration in loop
-uint88 constant UNSTAKE_BLOCK_DELAY = 1_209_600; // 7 days if block time is 0.5 seconds
-uint256 constant SLASHING_FREEZE_THRESHOLD = 7e16; // 7% of total equity, out of SCALE
 uint256 constant ATOMIC_MIN_FEE_WEI = 1e9; // 1 gwei floor for atomic paths
 
 uint256 constant EPOCHS_TRACKED = 8; // Must be a power of 2
 uint256 constant MONAD_EPOCH_LENGTH = 50_000; // Measured in blocks
-uint256 constant MONAD_EPOCH_DELAY_PERIOD = 5000; // Measured in blocks
-uint256 constant MIN_FREE_WITHDRAW_IDS = 8; // Min free withdraw IDs to keep available per validator
-uint256 constant SHMONAD_VALIDATOR_DEACTIVATION_PERIOD = 7; // How long it takes to cycle out an inactive validator
+uint256 constant SHMONAD_VALIDATOR_DEACTIVATION_PERIOD = 7; // Minimum epochs before inactive removal is eligible
+uint256 constant MAX_ACTIVE_VALIDATORS_FOR_ALLOCATION = 300; // Keeps the global two-pass allocation prepass gas-bounded
+uint8 constant POOLED_WITHDRAW_ID_MIN = 1;
+uint8 constant POOLED_WITHDRAW_ID_MAX = 128;
+uint8 constant ISOLATED_WITHDRAW_ID_MIN = 129;
+uint8 constant ISOLATED_WITHDRAW_ID_MAX = type(uint8).max;
+// Traditional unstake requests can only quote at `internalEpoch + 5` or `internalEpoch + 7`, so at most 7
+// distinct pending completion epochs can be live at once when a user requests once per epoch. The extra slot is
+// reserved for compacting already-matured requests so new requests do not consume a pending bucket.
+uint8 constant TRADITIONAL_UNSTAKE_REQUEST_SLOT_COUNT = 8;
+uint8 constant TRADITIONAL_UNSTAKE_PENDING_SLOT_COUNT = TRADITIONAL_UNSTAKE_REQUEST_SLOT_COUNT - 1;
+uint8 constant TRADITIONAL_UNSTAKE_MATURED_SLOT = TRADITIONAL_UNSTAKE_REQUEST_SLOT_COUNT - 1;
 
 uint256 constant SCALE = 1e18; // 100%
 uint256 constant TARGET_FLOAT = 2e16; // 2%
@@ -70,6 +78,9 @@ uint256 constant UINT120_MASK = type(uint120).max;
 
 // feeLib constant
 uint256 constant RAY = 1e27;
+uint256 constant DEFAULT_NON_STAKING_REVENUE_MULTIPLIER_RAY = 2 * RAY;
+uint256 constant MAX_NON_STAKING_REVENUE_MULTIPLIER_RAY = 20 * RAY;
+uint16 constant DEFAULT_STAKING_YIELD_DEADBAND_BPS = 8000;
 
 // Default affine fee curve parameters (Ray precision)
 // Fee curve: r(u) = m*u + c with

@@ -1,16 +1,17 @@
 [profile.default]
-  optimizer_runs = 50
-  timeout = 30000
+  optimizer = true
+  optimizer_runs = 200
+  code_size_limit = 131072
+  chain_id = 143
   block_gas_limit = 300000000
   gas_limit = 3000000000
   gas_price = 2000000000
-  solc_version = "0.8.28"
+  solc_version = "0.8.30"
   evm_version = "cancun"
   via_ir = true
   isolate = false
   gas_reports = ["ShMonad"]
   fs_permissions = [{ access = "read-write", path = "./"}]
-  json = true
 
 [profile.ci]
   fuzz = { runs = 10_000 }

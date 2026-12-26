@@ -1,26 +1,16 @@
 //SPDX-License-Identifier: BUSL-1.1
 pragma solidity >=0.8.28 <0.9.0;
 
-import { FixedPointMathLib as Math } from "@solady/utils/FixedPointMathLib.sol";
-import {
-    PendingBoost,
-    CashFlows,
-    WorkingCapital,
-    StakingEscrow,
-    AtomicCapital,
-    CurrentLiabilities,
-    AdminValues
-} from "../Types.sol";
-import { SCALE } from "../Constants.sol";
+import { CashFlows, WorkingCapital, StakingEscrow, AtomicCapital, CurrentLiabilities, AdminValues } from "../Types.sol";
 
 /*
 
 ShMonad Accounting 101:
 
-Double-Entry Bookkeeping means that every ledger change must be consist of two journal entries: a DEBIT and a CREDIT. 
-        
+Double-Entry Bookkeeping means that every ledger change must be consist of two journal entries: a DEBIT and a CREDIT.
+
     RULE: for a single entry, DEBIT = CREDIT
-    RULE: for all entries, sum of DEBITs = sum of CREDITs  
+    RULE: for all entries, sum of DEBITs = sum of CREDITs
 
 Ledgers fall into one of three types: ASSETS, EQUITY, LIABILITIES
 
@@ -29,16 +19,16 @@ Ledgers fall into one of three types: ASSETS, EQUITY, LIABILITIES
 
 And the most important rule of all:
 
-    RULE: ASSETS = EQUITY + LIABILITIES 
+    RULE: ASSETS = EQUITY + LIABILITIES
 
 Sometimes, ShMonad uses a CONTRA ASSET ledger to help track the correct balance in an ASSET
 
     RULE: ASSET = UNADJUSTED ASSET - CONTRA ASSET
-    RULE: CREDIT entries cause CONTRA ASSETS to *increase*, DEBIT entries cause CONTRA ASSETS to *decrease*. 
+    RULE: CREDIT entries cause CONTRA ASSETS to *increase*, DEBIT entries cause CONTRA ASSETS to *decrease*.
 
 NOTE: the ASSET "totalAllocated" is considered an UNADJUSTED ASSET and is offset by the "totalUtilized" CONTRA ASSET.
 
-Enforcing these rules at all times ensures balances are tracked properly and *verifiable*. 
+Enforcing these rules at all times ensures balances are tracked properly and *verifiable*.
 
 These are the ledger balances that ShMonad tracks:
 
@@ -49,10 +39,10 @@ These are the ledger balances that ShMonad tracks:
         - totalReserved: (MON) reserved, liquid MON intended to pay out to validators or to shMON redeemers
 
     CONTRA ASSETS:
-        - totalUtilized: (-MON) the amount of totalAllocated that has already been paid out to atomic unstakers 
+        - totalUtilized: (-MON) the amount of totalAllocated that has already been paid out to atomic unstakers
 
     LIABILITIES:
-        - rewardsPayable: MEV payments owed to validators that are escrowed temporarily by ShMonad 
+        - rewardsPayable: MEV payments owed to validators that are escrowed temporarily by ShMonad
         - redemptionsPayable: withdrawals owed to those who have burned their shMON but not yet collected their MON.
         - totalZeroYieldPayable: the amount of MON that is held in the zero-yield tranche, includes owner commission.
 
@@ -61,14 +51,14 @@ calculate EQUITY via the following equation:
 
     RULE: EQUITY = ASSETS - CONTRA ASSETS - LIABILITIES
 
-Regarding the timing: 
-    - shMON shares are minted on deposit / mint and ASSETS are increased at the same time. 
+Regarding the timing:
+    - shMON shares are minted on deposit / mint and ASSETS are increased at the same time.
     - shMON shares are burned at 'beginUnstake' rather than 'completeUnstake', but the ASSETS (either staked or
     unstaked) owed to the redeemer are held in the contract until the redemption is completed. To handle this,
     we add the future withdrawal amount to the redemptionsPayable liability.
 
 Reconciling accounting principles with the values visible on-chain is not always easy. We must make special
-accomodations in order to handle the native MON balance of a smart contract. Because there are only three 
+accomodations in order to handle the native MON balance of a smart contract. Because there are only three
 assets that are denominated in liquid MON, we know the following is always true for the ShMonad contract:
 
     RULE: MON balance = totalAllocated + totalCurrent + totalReserved
@@ -85,12 +75,12 @@ the totalCurrent balance.
 NOTE: This means that the code will often not explicitly handle increases (debits) or decreases (credits)
 intended for totalCurrent because the change to ShMonad's MON balance is already accounting for it. To
 improve readability, many parts of the code that implicitly increase or decrease the totalCurrent ledger
-have commented-out code for the totalCurrent entry placed directly above or below the offsetting entry. 
+have commented-out code for the totalCurrent entry placed directly above or below the offsetting entry.
 
 The "totalReserved" ASSET is intended to reserve (and thereby prevent from getting put into the staking queue) MON
-intended to pay off the LIABILITIES. One of the LIABILITIES, "rewardsPayable," is always collected as MON and 
-therefore *currently* does not need to go through the unstaking process. The other of the LIABILITIES, 
-"redemptionsPayable", may have had some of its balance finish unstaking as MON but it's very likely that not all 
+intended to pay off the LIABILITIES. One of the LIABILITIES, "rewardsPayable," is always collected as MON and
+therefore *currently* does not need to go through the unstaking process. The other of the LIABILITIES,
+"redemptionsPayable", may have had some of its balance finish unstaking as MON but it's very likely that not all
 of the amounts intended for redemptions has completed the unstaking / waiting process yet:
 
     RULE: redemptionsPayable = redemptionsPayable(MON) + redemptionsPayable(staked / unstaking)
@@ -101,33 +91,33 @@ This leads to the following deduction:
 
 ShMonad also tracks other values. The two most in-tune with the accounting system are "queueToStake" and
 "queueForUnstake". These values are NOT accounting values:
-    -   "queueToStake" helps allocate portions of totalCurrent to be staked with the correct validator (or 
-        the atomic unstaking pool), at which point that amount becomes credited from totalCurrent and debited 
+    -   "queueToStake" helps allocate portions of totalCurrent to be staked with the correct validator (or
+        the atomic unstaking pool), at which point that amount becomes credited from totalCurrent and debited
         to either totalStaked or totalAllocated.
-    -   "queueForUnstake" helps allocate portions of totalStaked to be unstaked from the correct validator 
-        (or the atomic unstaking pool), at which point that amount becomes credited from totalStaked and 
+    -   "queueForUnstake" helps allocate portions of totalStaked to be unstaked from the correct validator
+        (or the atomic unstaking pool), at which point that amount becomes credited from totalStaked and
         debited to totalReserved or totalCurrent.
-    
+
 NOTE: To make sure the "queueForUnstake" funds don't get reinserted into the staking cycle, when MON funds are received
 during the completion of the unstaking process they are debited to totalReserved if totalReserved is less than
-rewardsPayable+redemptionsPayable and debited to totalCurrent otherwise. 
+rewardsPayable+redemptionsPayable and debited to totalCurrent otherwise.
 
 ERC-4626 is a vault standard and interface used by many apps. As such, ShMonad is ERC-4626-compliant.
 
-ERC-4626 has a function called "totalAssets()", the purpose of which is to show how much MON is owned by 
+ERC-4626 has a function called "totalAssets()", the purpose of which is to show how much MON is owned by
 the holders of shMON. Unfortunately, the team that designed ERC-4626 is unfamiliar with accounting terminology,
-because the value returned by their funcction "totalAssets()" matches the exact description of EQUITY.
+because the value returned by their function "totalAssets()" matches the exact description of EQUITY.
 
-ShMonad is constantly earning revenue and increasing the amount of MON available to holders of shMON. To 
-prevent dilution attacks ("JIT Liquidity") in which a large amount of revenue is going to be earned and 
+ShMonad is constantly earning revenue and increasing the amount of MON available to holders of shMON. To
+prevent dilution attacks ("JIT Liquidity") in which a large amount of revenue is going to be earned and
 so new attackers mint new shMON in order to gain exposure to this revenue (thereby diluting the existing
-holders), the ERC-4626 "totalAssets()" function returns a different value for depositors than for 
+holders), the ERC-4626 "totalAssets()" function returns a different value for depositors than for
 redeemers.
 
 NOTE: Remember that ERC-4626's totalAssets() is improperly named in the context of accounting.
-    
+
     RULE: When calculating the shMON / MON rate for depositors:
-            ERC-4626's totalAssets() = totalEquity 
+            ERC-4626's totalAssets() = totalEquity
     NOTE: This is a higher rate that lowers the shMON per MON deposited.
 
     RULE: When calculating the shMON / MON rate for withdrawals:
@@ -172,6 +162,20 @@ library AccountingLib {
         return _saturatingSub(nativeTokenBalance, _atomicAssets + _reservedAssets);
     }
 
+    // Free-floating MON that is attributable to pooled shMON only after carving out isolated liquid MON.
+    function currentAssets(
+        WorkingCapital memory workingCapital,
+        AtomicCapital memory atomicCapital,
+        uint256 nativeTokenBalance,
+        uint256 isolatedLiquidAssets
+    )
+        internal
+        pure
+        returns (uint256)
+    {
+        return _saturatingSub(currentAssets(workingCapital, atomicCapital, nativeTokenBalance), isolatedLiquidAssets);
+    }
+
     // Assets available for atomic unstaking
     // NOTE: This is unadjusted by earnedRevenue and is meant to be used when calculating liquidity,
     // not when calculating the atomic unstaking fee
@@ -188,7 +192,7 @@ library AccountingLib {
     nativeTokenBalance) internal pure returns (uint256) {
         // Contra Assets
         uint256 _totalDistributed = uint256(atomicCapital.distributedAmount); // cancels out: -B
-        
+
         // Assets
         uint256 _totalStaked = uint256(workingCapital.stakedAmount);
         uint256 _totalAllocated = uint256(atomicCapital.allocatedAmount); // cancels out: +A
@@ -213,7 +217,7 @@ library AccountingLib {
     totalEquity = _totalStaked + _totalAllocated + _totalReserved + nativeTokenBalance - _totalReserved -
     _totalAllocated + _totalDistributed - _totalDistributed - _redemptionsPayable - _rewardsPayable -
     _totalZeroYieldPayable;
-         
+
             which simplifies down to:
 
         totalEquity = _totalStaked + nativeTokenBalance - _totalLiabilities;
@@ -244,6 +248,21 @@ library AccountingLib {
         return _totalStaked + nativeTokenBalance - totalLiabilities(liabilities, admin);
     }
 
+    /// @notice Total MON attributable to pooled shMON holders after carving out isolated stake assets.
+    function totalEquity(
+        WorkingCapital memory workingCapital,
+        CurrentLiabilities memory liabilities,
+        AdminValues memory admin,
+        uint256 nativeTokenBalance,
+        uint256 isolatedTotalAssets
+    )
+        internal
+        pure
+        returns (uint256 equity)
+    {
+        return _saturatingSub(totalEquity(workingCapital, liabilities, admin, nativeTokenBalance), isolatedTotalAssets);
+    }
+
     function maximumNewGlobalRedemptionAmount(
         WorkingCapital memory globalCapital,
         CurrentLiabilities memory liabilities,
@@ -264,6 +283,25 @@ library AccountingLib {
         return _saturatingSub(_equity, _illiquidAmount);
     }
 
+    function maximumNewGlobalRedemptionAmount(
+        WorkingCapital memory globalCapital,
+        CurrentLiabilities memory liabilities,
+        AdminValues memory admin,
+        StakingEscrow memory globalPending,
+        uint256 nativeTokenBalance,
+        uint256 isolatedTotalAssets
+    )
+        internal
+        pure
+        returns (uint256)
+    {
+        // This is the pooled redemption envelope, so isolated assets are removed before deciding how much new
+        // traditional-unstake liability pooled shMON can safely create.
+        uint256 _illiquidAmount = globalPending.pendingStaking;
+        uint256 _equity = totalEquity(globalCapital, liabilities, admin, nativeTokenBalance, isolatedTotalAssets);
+        return _saturatingSub(_equity, _illiquidAmount);
+    }
+
     // MON balance that is "unpurposed"
     function goodwill(
         WorkingCapital memory workingCapital,
@@ -276,6 +314,22 @@ library AccountingLib {
         returns (uint256)
     {
         uint256 _currentAssets = currentAssets(workingCapital, atomicCapital, nativeTokenBalance);
+        uint256 _currentStakingQueue = globalCashFlows_T0.queueToStake;
+        return _saturatingSub(_currentAssets, _currentStakingQueue);
+    }
+
+    function goodwill(
+        WorkingCapital memory workingCapital,
+        AtomicCapital memory atomicCapital,
+        CashFlows memory globalCashFlows_T0,
+        uint256 nativeTokenBalance,
+        uint256 isolatedLiquidAssets
+    )
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 _currentAssets = currentAssets(workingCapital, atomicCapital, nativeTokenBalance, isolatedLiquidAssets);
         uint256 _currentStakingQueue = globalCashFlows_T0.queueToStake;
         return _saturatingSub(_currentAssets, _currentStakingQueue);
     }

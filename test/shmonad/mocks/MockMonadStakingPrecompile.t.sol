@@ -2,8 +2,15 @@
 pragma solidity >=0.8.28 <0.9.0;
 
 import { Test } from "forge-std/Test.sol";
-import { IMonadStaking } from "src/shmonad/interfaces/IMonadStaking.sol";
 import { MockMonadStakingPrecompile } from "src/shmonad/mocks/MockMonadStakingPrecompile.sol";
+
+contract NativeStakingPayoutObserver {
+    uint256 public receiveCalls;
+
+    receive() external payable {
+        ++receiveCalls;
+    }
+}
 
 contract MockMonadStakingPrecompileTest is Test {
     MockMonadStakingPrecompile internal staking;
@@ -175,9 +182,7 @@ contract MockMonadStakingPrecompileTest is Test {
         assertEq(dStake, 1 ether);
         assertEq(deltaStake, 2 ether);
 
-        // Delta epochs are stored internally (external - INITIAL_INTERNAL_EPOCH).
-        uint64 internalEpoch = externalEpoch - staking.INITIAL_INTERNAL_EPOCH();
-        assertEq(deltaEpoch, internalEpoch + 1);
+        assertEq(deltaEpoch, externalEpoch + 1);
     }
 
     function test_MockMonadStaking_harnessLoadSnapshot_decodesAndSeeds() public {
@@ -212,7 +217,17 @@ contract MockMonadStakingPrecompileTest is Test {
             nextDeltaEpoch: 0
         });
 
-        MockMonadStakingPrecompile.WithdrawalSeed[] memory withdrawals = new MockMonadStakingPrecompile.WithdrawalSeed[](0);
+        uint64 withdrawalEpoch = externalEpoch - 1;
+        MockMonadStakingPrecompile.WithdrawalSeed[] memory withdrawals =
+            new MockMonadStakingPrecompile.WithdrawalSeed[](1);
+        withdrawals[0] = MockMonadStakingPrecompile.WithdrawalSeed({
+            valId: valId,
+            delegator: alice,
+            withdrawalId: 7,
+            amount: 2 ether,
+            accumulator: 77,
+            epoch: withdrawalEpoch
+        });
         bytes memory snapshot = abi.encode(externalEpoch, true, validators, delegators, withdrawals);
         staking.harnessLoadSnapshot(snapshot);
 
@@ -228,6 +243,12 @@ contract MockMonadStakingPrecompileTest is Test {
         (uint256 stake,, uint256 rewards,,,,) = staking.getDelegator(valId, alice);
         assertEq(stake, 3 ether);
         assertEq(rewards, 1 ether);
+
+        (uint256 withdrawalAmount, uint256 withdrawalAccumulator, uint64 returnedWithdrawalEpoch) =
+            staking.getWithdrawalRequest(valId, alice, 7);
+        assertEq(withdrawalAmount, 2 ether);
+        assertEq(withdrawalAccumulator, 77);
+        assertEq(returnedWithdrawalEpoch, withdrawalEpoch, "snapshot withdrawal epoch should round-trip externally");
     }
 
     function test_MockMonadStaking_harnessUpsertWithdrawals_allowsWithdraw() public {
@@ -326,8 +347,7 @@ contract MockMonadStakingPrecompileTest is Test {
             staking.getDelegator(valId, alice);
 
         assertEq(stakeBefore, 0);
-        (uint64 currentEpochExternal,) = staking.getEpoch();
-        uint64 currentEpoch = currentEpochExternal - staking.INITIAL_INTERNAL_EPOCH();
+        (uint64 currentEpoch,) = staking.getEpoch();
         assertEq(deltaStakeBefore, delegationAmount);
         assertEq(deltaEpochBefore, currentEpoch + 1);
 
@@ -363,12 +383,13 @@ contract MockMonadStakingPrecompileTest is Test {
         assertEq(stakeAfterCompound, expectedStakeAfterCompound);
 
         uint256 withdrawAmount = expectedStakeAfterCompound / 2;
+        (uint64 undelegateEpoch,) = staking.getEpoch();
         vm.prank(alice);
         staking.undelegate(valId, withdrawAmount, 1);
 
         (uint256 rAmount,, uint64 rEpoch) = staking.getWithdrawalRequest(valId, alice, 1);
-        assertGt(rEpoch, 0);
         assertEq(rAmount, withdrawAmount);
+        assertEq(rEpoch, undelegateEpoch + 1, "runtime withdrawal epoch should use the external epoch domain");
 
         _advanceMockEpoch();
         _advanceMockEpoch();
@@ -380,6 +401,40 @@ contract MockMonadStakingPrecompileTest is Test {
 
         (uint256 clearedAmount,,) = staking.getWithdrawalRequest(valId, alice, 1);
         assertEq(clearedAmount, 0);
+    }
+
+    function test_MockMonadStaking_payoutsCreditBalancesWithoutCallingRecipient() public {
+        uint256 selfStake = staking.ACTIVE_VALIDATOR_STAKE();
+        uint64 valId = _addValidator(validatorAuth, selfStake, 0);
+        NativeStakingPayoutObserver observer = new NativeStakingPayoutObserver();
+        uint256 delegationAmount = 10 * staking.MON();
+        _delegate(address(observer), valId, delegationAmount);
+        _advanceMockEpoch();
+
+        uint256 rewardAmount = 5 * staking.MON();
+        vm.deal(address(this), rewardAmount);
+        staking.harnessSyscallReward{ value: rewardAmount }(valId, rewardAmount);
+        uint256 expectedReward = rewardAmount * delegationAmount / (selfStake + delegationAmount);
+
+        vm.prank(address(observer));
+        staking.claimRewards(valId);
+        assertEq(address(observer).balance, expectedReward, "claimed reward should credit the recipient balance");
+        assertEq(observer.receiveCalls(), 0, "native reward credit must not execute recipient code");
+
+        vm.prank(address(observer));
+        staking.undelegate(valId, delegationAmount, 1);
+        _advanceMockEpoch();
+        _advanceMockEpoch();
+
+        uint256 balanceBeforeWithdrawal = address(observer).balance;
+        vm.prank(address(observer));
+        staking.withdraw(valId, 1);
+        assertEq(
+            address(observer).balance - balanceBeforeWithdrawal,
+            delegationAmount,
+            "withdrawal should credit the recipient balance"
+        );
+        assertEq(observer.receiveCalls(), 0, "native withdrawal credit must not execute recipient code");
     }
 
     function test_MockMonadStaking_externalReward_enforcesBoundsAndAccumulates() public {

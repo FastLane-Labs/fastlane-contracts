@@ -4,7 +4,6 @@ pragma solidity >=0.8.28 <0.9.0;
 import { ShMonadStorage } from "./Storage.sol";
 import { HoldsLib } from "./libraries/HoldsLib.sol";
 import { PolicyAccount, CommittedData, Policy } from "./Types.sol";
-import { IShMonad } from "./interfaces/IShMonad.sol";
 
 /// @title ShMonadHolds
 /// @author FastLane Labs

@@ -3,16 +3,14 @@ pragma solidity >=0.8.28 <0.9.0;
 
 import { Vm } from "forge-std/Vm.sol";
 import { stdStorage, StdStorage } from "forge-std/StdStorage.sol";
-import { BaseTest } from "../base/BaseTest.t.sol";
-import { ShMonad } from "../../src/shmonad/ShMonad.sol";
+import { ShMonadBaseTest } from "../base/BaseTest.t.sol";
 import { PERMIT_TYPEHASH } from "../../src/shmonad/Constants.sol";
+import { IERC20Full } from "../../src/shmonad/interfaces/IERC20Full.sol";
 
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 /// @dev Minimal ERC-1271 smart wallet that accepts signatures from a designated EOA.
 contract MockERC1271Wallet {
-    using ECDSA for bytes32;
-
     // ERC-1271 magic values
     bytes4 internal constant MAGICVALUE = 0x1626ba7e;
     bytes4 internal constant FAILVALUE  = 0xffffffff;
@@ -32,7 +30,7 @@ contract MockERC1271Wallet {
     receive() external payable {}
 }
 
-contract FLERC20Test is BaseTest {
+contract FLERC20Test is ShMonadBaseTest {
     using stdStorage for StdStorage;
 
     // Local mirrors for event assertions
@@ -96,6 +94,10 @@ contract FLERC20Test is BaseTest {
         assertEq(shMonad.name(), "ShMonad");
         assertEq(shMonad.symbol(), "shMON");
         assertEq(shMonad.decimals(), 18);
+    }
+
+    function test_FLERC20_realTotalSupply_matchesTotalSupply() public view {
+        assertEq(shMonad.realTotalSupply(), shMonad.totalSupply(), "realTotalSupply should mirror totalSupply");
     }
 
     function test_FLERC20_transferFrom_NoApprovalEventOnFiniteSpend() public {
@@ -498,43 +500,55 @@ contract FLERC20Test is BaseTest {
         assertEq(shMonad.allowance(alice, carol), allowAmount - spend, "allowance must reduce by spend");
     }
 
-    function test_FLERC20_permit_EOAWithCode_StillAcceptsECDSA() public {
-        // Scenario: A 7702-style EOA may have code at call-time. We must accept its ECDSA sig first,
-        // not force ERC-1271. This test "etches" code onto an EOA and confirms permit still works.
-
-        uint256 ownerPk = 0xA7702; // arbitrary private key
+    function test_FLERC20_permit_CodeBearingOwnerRejectsSignatureOutsideWalletPolicy() public {
+        uint256 ownerPk = 0xA7702;
         address owner = vm.addr(ownerPk);
         address spender = bob;
         uint256 value = 3 ether;
         uint256 deadline = block.timestamp + 1 days;
 
-        // Step 1: Keep the account "active" (optional, but mirrors other tests).
         vm.deal(owner, 2 ether);
         vm.prank(owner);
         shMonad.deposit{ value: 2 ether }(2 ether, owner);
 
-        // Step 2: Produce a canonical ECDSA signature from the owner's EOA key.
-        (uint8 v, bytes32 r, bytes32 s, ) = _signPermit(ownerPk, owner, spender, value, deadline);
+        (uint8 v, bytes32 r, bytes32 s, uint256 nonceBefore) =
+            _signPermit(ownerPk, owner, spender, value, deadline);
 
-        // Step 3: Simulate a 7702-like state by giving the EOA address some runtime code.
-        // Any non-empty bytecode will do; 0x00 is a single STOP opcode.
-        bytes memory dummyRuntime = hex"00";
-        vm.etch(owner, dummyRuntime);
-        assertGt(owner.code.length, 0, "owner must have non-empty code");
+        // Model a delegated account whose current wallet policy trusts a different signer.
+        MockERC1271Wallet walletPolicy = new MockERC1271Wallet(carol);
+        vm.etch(owner, address(walletPolicy).code);
 
-        // Step 4: Call permit and expect success via the ECDSA path.
         vm.prank(spender);
-        vm.expectEmit(true, true, false, true, address(shMonad));
-        emit Approval(owner, spender, value);
+        vm.expectRevert(abi.encodeWithSelector(IERC20Full.ERC2612InvalidSigner.selector, address(0), owner));
         shMonad.permit(owner, spender, value, deadline, v, r, s);
 
-        // Step 5: Assert allowance was set (i.e., ECDSA accepted despite code presence).
-        assertEq(shMonad.allowance(owner, spender), value, "permit must accept ECDSA even when owner has code");
+        assertEq(shMonad.allowance(owner, spender), 0, "rejected wallet policy must not set allowance");
+        assertEq(shMonad.nonces(owner), nonceBefore, "rejected permit must not consume nonce");
+    }
+
+    function test_FLERC20_permit_CodeBearingOwnerAcceptsSignatureApprovedByWalletPolicy() public {
+        uint256 ownerPk = 0xA7702;
+        address owner = vm.addr(ownerPk);
+        address spender = bob;
+        uint256 value = 3 ether;
+        uint256 deadline = block.timestamp + 1 days;
+
+        (uint8 v, bytes32 r, bytes32 s, uint256 nonceBefore) =
+            _signPermit(ownerPk, owner, spender, value, deadline);
+
+        // Model a delegated account whose current wallet policy still trusts its underlying key.
+        MockERC1271Wallet walletPolicy = new MockERC1271Wallet(owner);
+        vm.etch(owner, address(walletPolicy).code);
+
+        shMonad.permit(owner, spender, value, deadline, v, r, s);
+
+        assertEq(shMonad.allowance(owner, spender), value, "approved wallet policy should set allowance");
+        assertEq(shMonad.nonces(owner), nonceBefore + 1, "approved permit should consume nonce");
     }
 
     function test_FLERC20_permit_ERC1271SmartWallet() public {
         // Scenario: A 4337-style smart wallet (contract account) validates via ERC-1271.
-        // The token should accept permit by falling back to SignatureChecker / 1271 path.
+        // The token should accept a signature approved by the wallet's current policy.
 
         // --- setup signer EOA and smart wallet ---
         uint256 signerPk = 0x1271A11CE;                   // arbitrary private key
@@ -555,7 +569,7 @@ contract FLERC20Test is BaseTest {
         // Note: we sign the digest for `owner = wallet`, but with `signerPk` (EOA).
         (uint8 v, bytes32 r, bytes32 s, ) = _signPermit(signerPk, owner, spender, value, deadline);
 
-        // --- execute permit: must pass via ERC-1271 path ---
+        // --- execute permit through the ERC-1271 policy path ---
         vm.prank(spender);
         vm.expectEmit(true, true, false, true, address(shMonad));
         emit Approval(owner, spender, value);

@@ -4,14 +4,13 @@ pragma solidity >=0.8.28 <0.9.0;
 import { OwnableUpgradeable } from "@openzeppelin-upgradeable/contracts/access/OwnableUpgradeable.sol";
 import { EIP712Upgradeable } from "@openzeppelin-upgradeable/contracts/utils/cryptography/EIP712Upgradeable.sol";
 import { NoncesUpgradeable } from "@openzeppelin-upgradeable/contracts/utils/NoncesUpgradeable.sol";
-import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import { IERC20Permit } from "./interfaces/IERC20Full.sol";
 import { ShMonadHolds } from "./Holds.sol";
-import { Balance, Supply } from "./Types.sol";
+import { Balance } from "./Types.sol";
 import { PERMIT_TYPEHASH } from "./Constants.sol";
 
 /// @author FastLane Labs
@@ -72,7 +71,7 @@ abstract contract FastLaneERC20 is ShMonadHolds, EIP712Upgradeable, NoncesUpgrad
     /// @notice Gets the total committed balance of an account across all policies.
     /// @param account The address to check.
     /// @return The committed balance in shares.
-    /// @custom:selector 0xaff94332
+    /// @custom:selector 0x647a4772
     function balanceOfCommitted(address account) external view returns (uint256) {
         return s_balances[account].committed;
     }
@@ -161,16 +160,11 @@ abstract contract FastLaneERC20 is ShMonadHolds, EIP712Upgradeable, NoncesUpgrad
         bytes32 structHash = keccak256(abi.encode(PERMIT_TYPEHASH, owner, spender, value, _useNonce(owner), deadline));
         bytes32 hash = _hashTypedDataV4(structHash);
 
-        // 1) Try ECDSA first (works for EOAs, including 7702 EOAs with transient code)
-        // Use tryRecover to avoid reverting on malformed signatures, allowing ERC-1271 fallback
-        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(hash, v, r, s);
-        if (err != ECDSA.RecoverError.NoError || recovered != owner) {
-            // 2) If not an ECDSA signer, try ERC-1271 for contract accounts
-            if (owner.code.length == 0) revert ERC2612InvalidSigner(recovered, owner);
-            bytes memory sig = abi.encodePacked(r, s, v);
-            bool ok = SignatureChecker.isValidSignatureNow(owner, hash, sig);
-            require(ok, ERC2612InvalidSigner(address(0), owner));
-        }
+        // Code-bearing owners define their current signature policy through ERC-1271; EOAs use ECDSA.
+        require(
+            SignatureChecker.isValidSignatureNow(owner, hash, abi.encodePacked(r, s, v)),
+            ERC2612InvalidSigner(address(0), owner)
+        );
 
         _approve(owner, spender, value);
     }
@@ -240,7 +234,7 @@ abstract contract FastLaneERC20 is ShMonadHolds, EIP712Upgradeable, NoncesUpgrad
                 s_supply.total -= value128;
             }
         } else {
-            // Overflow IS possible as s_supply.total is not a uint128, but Balance.uncommitted is.
+            // Overflow reverts if the recipient's uint128-backed uncommitted balance would exceed its range.
             s_balances[to].uncommitted += value128;
         }
 

@@ -1,6 +1,8 @@
 //SPDX-License-Identifier: BUSL-1.1
 pragma solidity >=0.8.28 <0.9.0;
 
+import { TRADITIONAL_UNSTAKE_REQUEST_SLOT_COUNT } from "./Constants.sol";
+
 // 3 types of mutually exclusive shMON balances:
 // - Uncommitted: shMON that can be transferred freely.
 // - Committed: shMON that is committed to a Policy and has not yet started uncommitting.
@@ -86,6 +88,29 @@ struct UserUnstakeRequest {
     uint64 completionEpoch; // Epoch when the unstake request is able to be completed
 }
 
+// Tracks the full v1.2 traditional-unstake request set for 1 account in 1 mapping entry.
+// `occupiedBitmap` uses 1 bit per request slot, including the dedicated matured aggregate slot.
+struct UserUnstakesState {
+    UserUnstakeRequest[TRADITIONAL_UNSTAKE_REQUEST_SLOT_COUNT] requests;
+    uint8 occupiedBitmap; // Active-slot bitmap across the fixed per-account request set
+}
+
+struct IsolatedUnstakeRequest {
+    uint128 amountMon; // Locked principal amount in MON
+    uint64 completionEpoch; // Earliest internal epoch at which completion is allowed
+}
+
+struct IsolatedPendingStakeCohort {
+    uint120 amount; // Isolated MON scheduled for the same native activation epoch
+    uint64 activationEpoch; // Monad epoch in which the cohort becomes active
+}
+
+struct IsolatedPendingStakeState {
+    uint120 rewardProductiveStake; // Mature isolated stake awaiting source-verified principal activation
+    // At any current epoch, isolated delegations can only target current, current + 1, or current + 2.
+    IsolatedPendingStakeCohort[3] cohorts;
+}
+
 // ================================================== //
 //                 StakeTracker Types                 //
 // ================================================== //
@@ -103,8 +128,8 @@ struct Epoch {
 }
 
 struct RevenueSmoother {
-    uint120 earnedRevenueLast;
-    uint64 epochChangeBlockNumber;
+    uint120 earnedRevenueLast; // Notional balance at the active schedule's start; may be rebased
+    uint64 epochChangeBlockNumber; // Active schedule start block; not necessarily the latest epoch roll
 }
 
 struct ValidatorDataStorage {
@@ -113,6 +138,7 @@ struct ValidatorDataStorage {
     bool isActive;
     bool inActiveSet_Current;
     bool inActiveSet_Last;
+    uint64 activeSetObservationEpoch; // Raw Monad epoch of the latest native membership observation
 }
 
 struct ValidatorData {
@@ -157,9 +183,34 @@ struct StakingEscrow {
 }
 
 struct Revenue {
-    uint120 allocatedRevenue; // MON units used to offset the atomic unstaking pool
+    uint120 allocatedRevenue; // earnedRevenue already consumed or reserved by same-epoch accounting sinks
     uint120 earnedRevenue; // MON units retained by protocol
     bool alwaysTrue; // Avoids storing a zero slot to save gas on future writes
+}
+
+struct AllocationRevenue {
+    uint120 stakingYield; // MON units sourced from staking yield, tracked only for stake-allocation weighting
+    uint120 nonStakingRevenue; // MON units sourced from MEV / boosts / donations, tracked only for weighting
+    bool alwaysTrue; // Avoids storing a zero slot to save gas on future writes
+}
+
+struct TurnoverQueue {
+    uint120 queueForUnstake; // MON units attributable to turnover only; always a subset of aggregate queueForUnstake
+    bool alwaysTrue; // Avoids storing a zero slot to save gas on future writes
+}
+
+struct StakeAllocationConfig {
+    uint128 nonStakingRevenueMultiplierRay; // Zero means the default launch multiplier
+    uint64 splitStartEpoch; // First allocation round using split weighting; zero means active immediately
+    uint16 stakingYieldDeadbandBps; // Basis points of expected staking yield filtered from allocation scoring
+    bool includeIsolatedRewardsInStakeAllocation; // Include isolated rewards in the pooled allocation signal
+}
+
+struct AllocationTotals {
+    uint128 totalPooledTargetStake; // Cached sum of pooled validator target stake in the active set for the round
+    uint128 totalOverallocatedStake; // Cached sum of max(0, stake - idealWeightedStake) across the active set
+    uint128 totalAllocationSignalStake; // Cached sum of stake used for allocation scoring
+    uint128 totalAdjustedWeightedRevenue; // Cached sum of validator weighted revenue for the active set
 }
 
 struct PendingBoost {
@@ -176,6 +227,24 @@ struct WorkingCapital {
 struct CurrentLiabilities {
     uint128 rewardsPayable; // to validators
     uint128 redemptionsPayable; // illiquid
+}
+
+struct IsolatedValidatorState {
+    uint120 activeStake; // isolated productive stake with the validator
+    uint120 pendingStake; // isolated stake not yet locally classified as active and withdrawable
+    uint120 pendingUnstake; // isolated stake currently in the withdrawal delay
+    uint120 queuedRestake; // liquid isolated MON queued to re-stake into the same validator
+    uint120 queuedUnstake; // principal amount still needing undelegation
+    uint120 idleAssets; // liquid isolated MON held for claims / direct exits
+    uint120 redemptionsPayable; // locked principal owed to exited isolated users
+    uint120 snapshotPooledStake; // last-epoch pooled stake snapshot for reward splits
+    uint120 snapshotIsolatedStake; // last-epoch isolated stake snapshot for reward splits and allocation signal
+    uint120 snapshotProductiveIsolatedStake; // reward-productive isolated stake snapshot for staking-yield splits
+    uint8 pooledWithdrawalCursor; // next pooled withdrawal id candidate, range 1-128
+    uint8 isolatedWithdrawalCursor; // next isolated withdrawal id candidate, range 129-255
+    uint8 isolatedWithdrawalId; // isolated withdrawal id currently in flight
+    bool isolatedWithdrawalPending; // whether isolatedWithdrawalId is live in the precompile
+    bool snapshotsInitialized; // whether the validator completed an isolated snapshot roll
 }
 
 enum CashFlowType {

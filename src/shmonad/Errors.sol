@@ -30,14 +30,16 @@ abstract contract ShMonadErrors {
     error ValidatorDeactivationQueuedIncomplete();
     /// @custom:selector 0x06ba017e
     error ValidatorNotFullyRemoved();
+    /// @custom:selector 0xa1eff34c
+    error ValidatorHasOutstandingIsolatedState(uint64 validatorId);
     /// @custom:selector 0x1765091c
     error InvalidValidatorId(uint256 validatorId);
+    /// @custom:selector 0x2116771c
+    error ValidatorNotActive(uint64 validatorId);
     /// @custom:selector 0x59bff387
     error InvalidValidatorAddress(address coinbase);
     /// @custom:selector 0x19708e71
     error ValidatorNotFoundInPrecompile(uint64 validatorId);
-    /// @custom:selector 0xb4a306e6
-    error InsufficientAccumulatedCommission(uint256 requested, uint256 available);
     /// @custom:selector 0xb4f3aa46
     error CoinbaseAlreadyDeployed(uint64 valId, address coinbase);
     /// @custom:selector 0x965a2780
@@ -48,6 +50,8 @@ abstract contract ShMonadErrors {
     error CannotUnstakeZeroShares();
     /// @custom:selector 0x330438b0
     error InsufficientBalanceForUnstake();
+    /// @custom:selector 0xd8b81670
+    error NoUnstakeRequestSlotsAvailable(address account, uint256 activeRequests);
     /// @custom:selector 0x6a2c35e9
     error NoUnstakeRequestFound();
     /// @custom:selector 0xafc64529
@@ -56,6 +60,38 @@ abstract contract ShMonadErrors {
     error InsufficientBalanceAtomicUnstakingPool(uint256 requestedAmount, uint256 availableAmount);
     /// @custom:selector 0x3ab84a3e
     error InsufficientReservedLiquidity(uint256 requestedAmount, uint256 availableReserved);
+    /// @custom:selector 0xb0176847
+    error IsolatedDepositBelowMinimum(uint256 requestedAmount, uint256 minimumAmount);
+    /// @custom:selector 0xe266a44c
+    error IsolatedDepositWouldMintZeroShares(uint64 validatorId, uint256 requestedAmount);
+    /// @custom:selector 0x0be92248
+    error IsolatedSettlementInProgress(uint64 validatorId);
+    /// @custom:selector 0x6ec2737a
+    error IsolatedValidatorNotActive(uint64 validatorId);
+    /// @custom:selector 0x9685b14a
+    error IsolatedValidatorSnapshotNotReady(uint64 validatorId);
+    /// @custom:selector 0x8649e7d3
+    error IsolatedStakeInitiationFailed(uint64 validatorId, uint256 requestedAmount, uint256 actualAmount);
+    /// @custom:selector 0xbcc4ef3d
+    error InsufficientIsolatedShares(uint64 validatorId, address account, uint256 available, uint256 requested);
+    /// @custom:selector 0x2bbf0aa9
+    error IsolatedRemainderBelowMinimum(
+        uint64 validatorId, address account, uint256 remainingAmount, uint256 minimumAmount
+    );
+    /// @custom:selector 0xf402f88d
+    error NoIsolatedUnstakeRequestFound(address account, uint64 validatorId);
+    /// @custom:selector 0x23bc9b1e
+    error IsolatedCompletionEpochNotReached(uint64 validatorId, uint256 currentEpoch, uint256 completionEpoch);
+    /// @custom:selector 0xde2fcef2
+    error InsufficientIsolatedIdleAssets(uint64 validatorId, uint256 requestedAmount, uint256 availableAmount);
+    /// @custom:selector 0xf7b833ad
+    error IsolatedValidatorNotFullyIdle(uint64 validatorId);
+    /// @custom:selector 0x418f41de
+    error IsolatedDirectClaimUnavailable(uint64 validatorId);
+    /// @custom:selector 0xb85ab78a
+    error NoWithdrawalIdsAvailable(uint64 validatorId, bool isolated);
+    /// @custom:selector 0xc963dbb2
+    error UnexpectedIsolatedWithdrawalAmount(uint64 validatorId, uint256 expectedAmount, uint256 actualAmount);
 
     // --------------------------------------------- //
     //              ValidatorRegistry                //
@@ -64,8 +100,24 @@ abstract contract ShMonadErrors {
     error CommissionMustBeBelow100Percent();
     /// @custom:selector 0xb9b751ff
     error PercentageMustBeBelow100Percent();
+    /// @custom:selector 0x7c6af36d
+    error InvalidNonStakingRevenueMultiplier(
+        uint256 requestedMultiplierRay, uint256 minMultiplierRay, uint256 maxMultiplierRay
+    );
+    /// @custom:selector 0x4c1e35b7
+    error InvalidStakingYieldDeadband(uint256 requestedDeadbandBps, uint256 maxDeadbandBps);
+    /// @custom:selector 0xdd3daf3d
+    error ActiveValidatorLimitExceeded(uint256 requestedActiveValidators, uint256 maxActiveValidators);
     /// @custom:selector 0x04a5b3ee
     error Create2Failed();
+    /// @custom:selector 0xbca6011e
+    error CoinbaseBeaconNotInitialized();
+    /// @custom:selector 0x60d126a0
+    error CoinbaseBeaconAlreadyInitialized();
+    /// @custom:selector 0xd443ba41
+    error InvalidCoinbaseImplementation(address implementation);
+    /// @custom:selector 0xe984ebe3
+    error IncompatibleCoinbaseImplementation(address implementation);
 
     // --------------------------------------------- //
     //                   Policies                    //
@@ -104,6 +156,10 @@ abstract contract ShMonadErrors {
     // --------------------------------------------- //
     /// @custom:selector 0x8b8c8548
     error InsufficientZeroYieldBalance(uint256 available, uint256 requested);
+    /// @custom:selector 0x896cf8d8
+    error InvalidZeroYieldToken(address token);
+    /// @custom:selector 0xc2ed66c5
+    error NotZeroYieldToken(address caller);
 
     // --------------------------------------------- //
     //                   ERC4626                     //
@@ -112,6 +168,8 @@ abstract contract ShMonadErrors {
     error IncorrectNativeTokenAmountSent();
     /// @custom:selector 0xdb9a092c
     error InvalidFeeRate(uint256 feeRate);
+    /// @custom:selector 0x874a6983
+    error CBPooledShareRate(uint256 previousEquity, uint256 previousSupply, uint256 nextEquity, uint256 nextSupply);
 
     // --------------------------------------------- //
     //                    Safety                     //
@@ -126,6 +184,8 @@ abstract contract ShMonadErrors {
     // --------------------------------------------- //
     /// @custom:selector 0x0d622feb
     error UnauthorizedInitializer();
+    /// @custom:selector 0x13fbf435
+    error NotCodeUpgradeAuthority(address caller);
 
     // --------------------------------------------- //
     //              AtomicUnstakePool                //
@@ -148,6 +208,8 @@ abstract contract ShMonadErrors {
     error WillOverflowOnBitshift();
     /// @custom:selector 0x4cce29f0
     error ValidatorAvailableExceedsTargetStake(uint256 availableMON, uint256 targetStakeMON);
+    /// @custom:selector 0x341d8576
+    error AllocationRoundInProgress();
 
     // --------------------------------------------- //
     //           Legacy Migration errors             //

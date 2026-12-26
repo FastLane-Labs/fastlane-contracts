@@ -2,29 +2,20 @@
 pragma solidity >=0.8.28 <0.9.0;
 
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
-import { ReentrancyGuardTransientUpgradeable } from
-    "@openzeppelin-upgradeable/contracts/utils/ReentrancyGuardTransientUpgradeable.sol";
+import {
+    ReentrancyGuardTransientUpgradeable
+} from "@openzeppelin-upgradeable/contracts/utils/ReentrancyGuardTransientUpgradeable.sol";
 import { SafeTransferLib } from "@solady/utils/SafeTransferLib.sol";
 import { SafeCastLib } from "@solady/utils/SafeCastLib.sol";
 
 import { FastLaneERC20 } from "./FLERC20.sol";
-import { IERC4626Custom } from "./interfaces/IERC4626Custom.sol";
 import { IShMonad } from "./interfaces/IShMonad.sol";
 import { IMonadStaking } from "./interfaces/IMonadStaking.sol";
-import {
-    Epoch,
-    CashFlows,
-    AtomicCapital,
-    StakingEscrow,
-    PendingBoost,
-    WorkingCapital,
-    UserUnstakeRequest,
-    CurrentLiabilities,
-    RevenueSmoother
-} from "./Types.sol";
+import { WorkingCapital, RevenueSmoother } from "./Types.sol";
 import { NATIVE_TOKEN, SCALE, MONAD_EPOCH_LENGTH } from "./Constants.sol";
 
 import { AccountingLib } from "./libraries/AccountingLib.sol";
+import { CircuitBreakerLib as CBLib } from "./libraries/CircuitBreakerLib.sol";
 
 import { PrecompileHelpers } from "./PrecompileHelpers.sol";
 
@@ -35,35 +26,32 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     using SafeCastLib for uint256;
     using SafeTransferLib for address;
     using AccountingLib for WorkingCapital;
-    using AccountingLib for AtomicCapital;
-    using AccountingLib for CurrentLiabilities;
 
     // --------------------------------------------- //
     //            ERC4626 Custom Functions           //
     // --------------------------------------------- //
 
-    /// @notice Boosts yield by donating native MON directly to ShMonad's unstake pool.
-    /// @dev Uses `msg.value` as the donation amount and leaves the assets inside the contract as surplus yield.
+    /// @notice Boosts yield by donating native MON to ShMonad holders.
+    /// @dev Applies boost commission, records the net amount as earned revenue, and queues liquid MON for staking.
     /// @param yieldOriginator Address credited in events/analytics as the source of the yield boost.
-    /// @custom:selector 0x5357a136
-    function boostYield(address yieldOriginator) external payable nonReentrant {
+    /// @custom:selector 0x4dc4993a
+    function boostYield(address yieldOriginator) external payable nonReentrant cbPooledShareRate {
         _handleBoostYield(msg.value.toUint128());
         emit BoostYield(_msgSender(), yieldOriginator, 0, msg.value, false);
     }
 
     /// @notice Boosts yield by burning a specific address's shMON shares and donating the underlying value.
-    /// @dev Converts `shares` to MON using the current exchange rate, spending allowance if `msg.sender != from`.
+    /// @dev Converts `shares` to MON using the smoothed exit rate, spending allowance if `msg.sender != from`.
     /// The MON remains in the contract so the shares:assets ratio improves for all remaining holders.
     /// @param shares Amount of shMON to burn for the yield boost.
     /// @param from Address providing the shares that will be burned.
     /// @param yieldOriginator Address attributed as the source of the boost in emitted events.
     /// @custom:selector 0x5357a136
-    function boostYield(uint256 shares, address from, address yieldOriginator) external nonReentrant {
+    function boostYield(uint256 shares, address from, address yieldOriginator) external nonReentrant cbPooledShareRate {
+        // Share-burn boosts add to recent-revenue accounting without new MON entering the contract. Value them on the
+        // same smoothed basis used by exits so the added offset cannot lower user-facing redeem/unstake quotes.
         uint256 _assets = _convertToAssets({
-            shares: shares,
-            rounding: Math.Rounding.Floor,
-            deductRecentRevenue: false,
-            deductMsgValue: false
+            shares: shares, rounding: Math.Rounding.Floor, deductRecentRevenue: true, deductMsgValue: false
         });
 
         if (from != _msgSender()) {
@@ -82,7 +70,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     /// @param validatorId The ID of the validator receiving attribution for the reward.
     /// @param feeRate The fee rate applied to the reward (scaled by 1e18).
     /// @custom:selector 0xe5cdc7c7
-    function sendValidatorRewards(uint64 validatorId, uint256 feeRate) external payable nonReentrant {
+    function sendValidatorRewards(uint64 validatorId, uint256 feeRate) external payable nonReentrant cbPooledShareRate {
         require(feeRate <= SCALE, InvalidFeeRate(feeRate));
         (uint120 _validatorPayout, uint120 _feeTaken) = _handleValidatorRewards(validatorId, msg.value, feeRate);
 
@@ -107,6 +95,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
         virtual
         notWhenClosed
         nonReentrant
+        cbPooledShareRate
         returns (uint256)
     {
         uint256 maxAssets = maxDeposit(receiver);
@@ -146,6 +135,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
         virtual
         notWhenClosed
         nonReentrant
+        cbPooledShareRate
         returns (uint256)
     {
         uint256 maxShares = maxMint(receiver);
@@ -167,8 +157,21 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     /// The fee is calculated based on the pool's utilization rate and the configured fee curve.
     /// The fee is deducted from the assets before they are sent to the receiver.
     /// To estimate the fee, use the `previewWithdraw()` function.
+    /// @dev This ERC4626-compatible entrypoint does not enforce a caller-provided maximum shares-burned bound. The
+    /// atomic unstake fee can change between preview and execution as pool utilization changes. Callers that rely on
+    /// a prior preview, or integrations executing on behalf of users, should prefer `withdrawWithSlippageProtection()`.
     /// @custom:selector 0xb460af94
-    function withdraw(uint256 assets, address receiver, address owner) public virtual nonReentrant returns (uint256) {
+    function withdraw(
+        uint256 assets,
+        address receiver,
+        address owner
+    )
+        public
+        virtual
+        nonReentrant
+        cbPooledShareRate
+        returns (uint256)
+    {
         require(receiver != address(0), ZeroAddress());
         uint256 maxAssets = maxWithdraw(owner);
         require(assets <= maxAssets, ERC4626ExceededMaxWithdraw(owner, assets, maxAssets));
@@ -211,8 +214,21 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     /// The fee is calculated based on the pool's utilization rate and the configured fee curve.
     /// The fee is deducted from the assets before they are sent to the receiver.
     /// To estimate the fee, use the `previewRedeem()` function.
+    /// @dev This ERC4626-compatible entrypoint does not enforce a caller-provided minimum assets-out bound. The atomic
+    /// unstake fee can change between preview and execution as pool utilization changes. Callers that rely on a prior
+    /// preview, or integrations executing on behalf of users, should prefer `redeemWithSlippageProtection()`.
     /// @custom:selector 0xba087652
-    function redeem(uint256 shares, address receiver, address owner) public virtual nonReentrant returns (uint256) {
+    function redeem(
+        uint256 shares,
+        address receiver,
+        address owner
+    )
+        public
+        virtual
+        nonReentrant
+        cbPooledShareRate
+        returns (uint256)
+    {
         require(receiver != address(0), ZeroAddress());
         uint256 maxShares = maxRedeem(owner);
         require(shares <= maxShares, ERC4626ExceededMaxRedeem(owner, shares, maxShares));
@@ -329,24 +345,46 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
 
     function _previewDeposit(uint256 assets, bool deductMsgValue) internal view virtual returns (uint256) {
         return _convertToShares({
-            assets: assets,
-            rounding: Math.Rounding.Floor,
-            deductRecentRevenue: false,
-            deductMsgValue: deductMsgValue
+            assets: assets, rounding: Math.Rounding.Floor, deductRecentRevenue: false, deductMsgValue: deductMsgValue
         });
     }
 
     function _previewMint(uint256 shares, bool deductMsgValue) internal view virtual returns (uint256) {
         return _convertToAssets({
-            shares: shares,
-            rounding: Math.Rounding.Ceil,
-            deductRecentRevenue: false,
-            deductMsgValue: deductMsgValue
+            shares: shares, rounding: Math.Rounding.Ceil, deductRecentRevenue: false, deductMsgValue: deductMsgValue
         });
     }
 
     function _decimalsOffset() internal view virtual returns (uint8) {
         return 0;
+    }
+
+    function _pooledShareRateEquitySnapshot() internal view returns (uint256 equity) {
+        equity = _totalEquity({ deductRecentRevenue: false });
+        // Payable calls see msg.value in address(this).balance before modifiers run. If pooled equity is already zero
+        // after liability/isolated carve-outs, the pre-call pooled equity is zero, so saturate instead of making the
+        // breaker the first revert in recovery-like states.
+        if (msg.value != 0) equity = equity > msg.value ? equity - msg.value : 0;
+    }
+
+    function _assertPooledShareRateNotDecreased(uint256 previousEquity, uint256 previousSupply) internal view {
+        uint256 _nextEquity = _totalEquity({ deductRecentRevenue: false });
+        uint256 _nextSupply = _realTotalSupply();
+        uint256 _virtualShares = 10 ** _decimalsOffset();
+        require(
+            CBLib.isNonDecreasingRate(previousEquity, previousSupply, _nextEquity, _nextSupply, _virtualShares),
+            CBPooledShareRate(previousEquity, previousSupply, _nextEquity, _nextSupply)
+        );
+    }
+
+    // External accounting paths use the same virtual-offset share-rate invariant as ERC-4626 pricing. This makes
+    // neutral or yield-positive assumptions explicit when mutating shared liabilities, reserves, or isolated
+    // carve-outs.
+    modifier cbPooledShareRate() {
+        uint256 _previousEquity = _pooledShareRateEquitySnapshot();
+        uint256 _previousSupply = _realTotalSupply();
+        _;
+        _assertPooledShareRateNotDecreased(_previousEquity, _previousSupply);
     }
 
     // --------------------------------------------- //
@@ -371,7 +409,8 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     /// @dev Returns the total assets attributed to real, minted shMON. AKA equity.
     function _totalEquity(bool deductRecentRevenue) internal view virtual override returns (uint256) {
         WorkingCapital memory _globalCapital = s_globalCapital;
-        uint256 _equity = _globalCapital.totalEquity(s_globalLiabilities, s_admin, address(this).balance);
+        uint256 _equity =
+            _globalCapital.totalEquity(s_globalLiabilities, s_admin, address(this).balance, s_isolatedTotalAssets);
         if (deductRecentRevenue) {
             uint256 _recentRevenue = _recentRevenueOffset();
             return _equity > _recentRevenue ? _equity - _recentRevenue : 0;
@@ -380,18 +419,24 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     }
 
     /// @dev Returns any recently-earned revenue that should not be included in totalAssets in order to mitigate the
-    /// dilutive impact of JIT LPing on unusually large revenue.
+    /// dilutive impact of JIT LPing on unusually large revenue. Current-epoch global revenue remains fully excluded
+    /// until a global crank rotates the bucket. Around epoch boundaries, integrations that need freshness-correct exit
+    /// quotes should call `crank()` until it returns true before relying on ERC4626 exit previews; at minimum, treat
+    /// `isGlobalCrankAvailable() == true` as a stale-quote signal.
     function _recentRevenueOffset() internal view virtual returns (uint256) {
-        RevenueSmoother memory _revenueSmoother = s_revenueSmoother;
-        uint256 _blocksSinceEpochChange = block.number - uint256(_revenueSmoother.epochChangeBlockNumber);
-        uint256 _lastRevenue = _revenueSmoother.earnedRevenueLast;
+        return uint256(globalRevenuePtr_N(0).earnedRevenue) + _unvestedSmootherRevenue(s_revenueSmoother);
+    }
+
+    /// @dev Returns the portion of one smoother cohort that remains hidden at the current block.
+    function _unvestedSmootherRevenue(RevenueSmoother memory revenueSmoother) internal view returns (uint256) {
+        uint256 _blocksSinceEpochChange = block.number - uint256(revenueSmoother.epochChangeBlockNumber);
+        uint256 _lastRevenue = revenueSmoother.earnedRevenueLast;
         if (_blocksSinceEpochChange > MONAD_EPOCH_LENGTH || _lastRevenue == 0) {
-            return uint256(globalRevenuePtr_N(0).earnedRevenue);
+            return 0;
         }
         uint256 _unearnedBlocks = MONAD_EPOCH_LENGTH - _blocksSinceEpochChange;
         // Round up in the unearnedRevenue calculation to avoid overstating equity
-        uint256 _unearnedRevenue = _lastRevenue.mulDiv(_unearnedBlocks, MONAD_EPOCH_LENGTH, Math.Rounding.Ceil);
-        return uint256(globalRevenuePtr_N(0).earnedRevenue) + _unearnedRevenue;
+        return _lastRevenue.mulDiv(_unearnedBlocks, MONAD_EPOCH_LENGTH, Math.Rounding.Ceil);
     }
 
     /// @dev See {IERC4626-convertToShares}.
@@ -418,16 +463,16 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
         });
     }
 
-    /// @dev See {IERC4626-maxDeposit}.
+    /// @dev See {IERC4626-maxDeposit}. Closed vaults advertise zero capacity to match `deposit()`'s entry guard.
     /// @custom:selector 0x402d267d
     function maxDeposit(address) public view virtual returns (uint256) {
-        return type(uint128).max;
+        return globalEpochPtr_N(0).closed ? 0 : type(uint128).max;
     }
 
-    /// @dev See {IERC4626-maxMint}.
+    /// @dev See {IERC4626-maxMint}. Closed vaults advertise zero capacity to match `mint()`'s entry guard.
     /// @custom:selector 0xc63d75b6
     function maxMint(address) public view virtual returns (uint256) {
-        return type(uint128).max;
+        return globalEpochPtr_N(0).closed ? 0 : type(uint128).max;
     }
 
     /// @dev See {IERC4626-maxWithdraw}.
@@ -437,10 +482,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
 
         // Convert shares to assets
         uint256 _assets = _convertToAssets({
-            shares: _shares,
-            rounding: Math.Rounding.Floor,
-            deductRecentRevenue: true,
-            deductMsgValue: false
+            shares: _shares, rounding: Math.Rounding.Floor, deductRecentRevenue: true, deductMsgValue: false
         });
 
         // Apply AtomicUnstakePool fee to assets, based on pool utilization. `revertIfNetExceedsLiquidity` is set to
@@ -460,10 +502,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
 
         // Convert shares to assets
         uint256 grossAssets = _convertToAssets({
-            shares: ownerShares,
-            rounding: Math.Rounding.Floor,
-            deductRecentRevenue: true,
-            deductMsgValue: false
+            shares: ownerShares, rounding: Math.Rounding.Floor, deductRecentRevenue: true, deductMsgValue: false
         });
 
         // Clamp by liquidity using the same forward model as runtime withdraws.
@@ -477,10 +516,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
 
         // Use floor so previewRedeem(maxRedeem) cannot exceed the liquidity-capped net.
         return _convertToShares({
-            assets: grossCapped,
-            rounding: Math.Rounding.Floor,
-            deductRecentRevenue: true,
-            deductMsgValue: false
+            assets: grossCapped, rounding: Math.Rounding.Floor, deductRecentRevenue: true, deductMsgValue: false
         });
     }
 
@@ -488,10 +524,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     /// @custom:selector 0xef8b30f7
     function previewDeposit(uint256 assets) public view virtual returns (uint256) {
         return _convertToShares({
-            assets: assets,
-            rounding: Math.Rounding.Floor,
-            deductRecentRevenue: false,
-            deductMsgValue: false
+            assets: assets, rounding: Math.Rounding.Floor, deductRecentRevenue: false, deductMsgValue: false
         });
     }
 
@@ -517,10 +550,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
 
         // Convert before-fee assets to shares
         shares = _convertToShares({
-            assets: _beforeFeeAssets,
-            rounding: Math.Rounding.Ceil,
-            deductRecentRevenue: true,
-            deductMsgValue: false
+            assets: _beforeFeeAssets, rounding: Math.Rounding.Ceil, deductRecentRevenue: true, deductMsgValue: false
         });
     }
 
@@ -536,7 +566,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     }
 
     // --------------------------------------------- //
-    //                 View Functions                //
+    //              Detailed Preview Views           //
     // --------------------------------------------- //
 
     /// @notice Detailed preview for redeem: splits gross, fee, and net assets.
@@ -551,10 +581,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
         returns (uint256 grossAssets, uint256 feeAssets, uint256 netAssets)
     {
         grossAssets = _convertToAssets({
-            shares: shares,
-            rounding: Math.Rounding.Floor,
-            deductRecentRevenue: true,
-            deductMsgValue: false
+            shares: shares, rounding: Math.Rounding.Floor, deductRecentRevenue: true, deductMsgValue: false
         });
         feeAssets = _quoteFeeFromGrossAssetsNoLiquidityLimit(grossAssets);
         netAssets = grossAssets - feeAssets;
@@ -573,10 +600,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     {
         (grossAssets, feeAssets) = _quoteGrossAndFeeFromNetAssetsNoLiquidityLimit(netAssets);
         shares = _convertToShares({
-            assets: grossAssets,
-            rounding: Math.Rounding.Ceil,
-            deductRecentRevenue: true,
-            deductMsgValue: false
+            assets: grossAssets, rounding: Math.Rounding.Ceil, deductRecentRevenue: true, deductMsgValue: false
         });
     }
 
@@ -584,10 +608,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
         // Treat the asset value of `shares` as gross ask and run the limit-aware forward model once; use its clamped
         // net for preview.
         uint256 _grossAssets = _convertToAssets({
-            shares: shares,
-            rounding: Math.Rounding.Floor,
-            deductRecentRevenue: true,
-            deductMsgValue: false
+            shares: shares, rounding: Math.Rounding.Floor, deductRecentRevenue: true, deductMsgValue: false
         });
         feeAssets = _quoteFeeFromGrossAssetsNoLiquidityLimit(_grossAssets);
         netAssets = _grossAssets - feeAssets;
@@ -597,10 +618,7 @@ abstract contract FastLaneERC4626 is FastLaneERC20, PrecompileHelpers, Reentranc
     /// @custom:selector 0x91767552
     function previewUnstake(uint256 shares) public view virtual returns (uint256) {
         return _convertToAssets({
-            shares: shares,
-            rounding: Math.Rounding.Floor,
-            deductRecentRevenue: true,
-            deductMsgValue: false
+            shares: shares, rounding: Math.Rounding.Floor, deductRecentRevenue: true, deductMsgValue: false
         });
     }
 

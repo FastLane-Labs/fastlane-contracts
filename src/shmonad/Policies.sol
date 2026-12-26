@@ -1,16 +1,13 @@
 //SPDX-License-Identifier: BUSL-1.1
 pragma solidity >=0.8.28 <0.9.0;
 
-import { SafeTransferLib } from "@solady/utils/SafeTransferLib.sol";
 import { FixedPointMathLib as Math } from "@solady/utils/FixedPointMathLib.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 import { AtomicUnstakePool } from "./AtomicUnstakePool.sol";
-import { IShMonad } from "./interfaces/IShMonad.sol";
 import {
     Balance,
     Policy,
-    PolicyAccount,
     CommittedData,
     UncommittingData,
     TopUpData,
@@ -26,7 +23,6 @@ import { MIN_TOP_UP_PERIOD_BLOCKS } from "./Constants.sol";
 /// @dev Implements commitment mechanism for shMON shares to policies with agent-controlled operations
 /// and secure uncommitting with escrow periods. Uses an approval-based mechanism for uncommit completion.
 abstract contract Policies is AtomicUnstakePool {
-    using SafeTransferLib for address;
     using SafeCast for uint256;
 
     /// @notice Initializes the Policies contract
@@ -437,7 +433,7 @@ abstract contract Policies is AtomicUnstakePool {
     }
 
     // --------------------------------------------- //
-    //                  View Functions               //
+    //               Policy State Views              //
     // --------------------------------------------- //
 
     /// @notice Returns top-up settings for an account (no structs).
@@ -700,8 +696,8 @@ abstract contract Policies is AtomicUnstakePool {
 
             // Take the shortfall from uncommitting, up to a max of the account's total uncommitting balance
             uint128 takenFromUncommitting = Math.min(
-                minCommittedRequired - uint256(fundsAvailable), uint256(uncommittingData.uncommitting)
-            ).toUint128();
+                    minCommittedRequired - uint256(fundsAvailable), uint256(uncommittingData.uncommitting)
+                ).toUint128();
 
             // Decrease account's uncommitting balance
             uncommittingData.uncommitting -= takenFromUncommitting;
@@ -719,7 +715,7 @@ abstract contract Policies is AtomicUnstakePool {
             // Update fundsAvailable after moving funds from uncommitting to committed above
             fundsAvailable = committedData.committed - held128;
 
-            // TODO add new event here to indicate flow of funds from uncommitting back to committed
+            if (takenFromUncommitting != 0) emit UncommittingRecommitted(policyID, account, takenFromUncommitting);
         }
 
         // Second, if fundsAvailable is still insufficient, try top-up from uncommitted balance
@@ -796,7 +792,7 @@ abstract contract Policies is AtomicUnstakePool {
             // Finally, decrease supply.total (uncommitted) by shares which will be burnt for underlying
             supply.total -= shares;
 
-            // TODO add event to indicate that committed shMON was instantly uncommitted + completed + withdrawn
+            emit CommittedSharesSpentAsUnderlying(policyID, account, shares);
         }
 
         // Persist supply changes to storage
@@ -865,7 +861,7 @@ abstract contract Policies is AtomicUnstakePool {
 
         // committedTotalSupply has increased by `sharesCommitted`. This change to the storage value must be made
         // separately
-        // to minimize gas useage.
+        // to minimize gas usage.
         return sharesCommitted;
     }
 
