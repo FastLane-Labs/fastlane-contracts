@@ -1,7 +1,8 @@
 [profile.default]
   optimizer = true
   optimizer_runs = 200
-  code_size_limit = 131072
+  # The largest test harness embeds multiple implementations and exceeds the mainnet contract limit.
+  code_size_limit = 524288
   chain_id = 143
   block_gas_limit = 300000000
   gas_limit = 3000000000
