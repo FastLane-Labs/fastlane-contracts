@@ -1,13 +1,13 @@
 # Complex Scenario Reference
 
 This README documents the calculations and invariants verified by
-`ComplexScenarios.t.sol`. The intent is that anyone can reproduce every number
-the tests assert using the public getters on `TestShMonad` plus the mock stake
-precompile.
+`ComplexScenariosAccounting.t.sol` and `ComplexScenariosStaking.t.sol`. The
+intent is that anyone can reproduce every number the tests assert using the
+public getters on `TestShMonad` plus the mock stake precompile.
 
 ## Test harness recap
 
-* `BaseTest` wires up a `TestShMonad` proxy and etches the mock Monad staking
+* `ShMonadBaseTest` wires up a `TestShMonad` proxy and etches the mock Monad staking
   precompile at `0x000...1000` before the vault is constructed (the constructor
   reads precompile constants).
 * `scenarioShMonad` is a payable handle to the deployed proxy. After setup it
@@ -19,31 +19,37 @@ precompile.
   recomputed out of band.
 * `_advanceEpoch(bool inDelay)` rolls the block by `MONAD_EPOCH_LENGTH + 1`,
   calls `harnessSyscallOnEpochChange(inDelay)` on the mock precompile, then
-  invokes `startNextEpoch()` on the vault. This mirrors the chain transition that
+  invokes `crank()` on the vault until the pass completes. This mirrors the chain transition that
   drains scheduled stake and materialises gated boosts.
 
-### Sentinel values
+### Windowed state
 
-The tracker structs store `1` in several fields to avoid division-by-zero on the
-first crank. Whenever we compare earned revenue we subtract that sentinel (see
-`_validatorEarned`). Apply the same adjustment when reading storage directly.
+Cash-flow, pending, revenue, and allocation-revenue structs include an
+`alwaysTrue` storage marker. It keeps a rotated slot nonzero to reduce the cost
+of later writes, but is not part of any accounting amount. The `*_N(delta)`
+getters resolve circular-buffer entries relative to the current internal epoch;
+use those helpers instead of assuming a physical array index.
 
 ## Useful formulas
 
 ```text
-pool'   = pool + deposit
-stake'  = targetStake + deposit
+totalAssets'  = totalAssets + deposit
+queueToStake' = queueToStake + deposit
 ```
 
-Deposits route through `_afterDeposit`, which applies both adjustments.
+Deposits route through `_accountForDeposit`. The MON initially remains liquid
+and enters the current staking queue; the next global crank updates atomic
+liquidity and validator allocation.
 
 ```text
-pool'   = pool + boost
-earned' = earned + boost
+nativeBalance' = nativeBalance + reward
+reward          = validatorPayout + pooledYield + isolatedYield + commission
 ```
 
-`_handleBoostYield` credits both the pool liquidity and the earned-revenue
-weighting for the targeted validator.
+Validator rewards can be split between deferred validator payout, pooled
+revenue, isolated revenue, and zero-yield commission. Only the pooled portion
+enters global revenue smoothing, and only eligible validator attribution enters
+the active allocation signal.
 
 ```text
 shareAssets = convertToAssets(shares)
@@ -57,17 +63,21 @@ Instant withdraw burns the previewed shares and deducts the **net** assets from
 liquidity. Use `quoteFeeFromGrossAssetsNoLiquidityLimit(gross)` to reverse-engineer
 fees from a gross target.
 
-`totalAssets()` equals:
+In a valid accounting state, pooled `totalAssets()` is:
 
 ```text
-address(this).balance
-+ s_stakeTotals.floating
-- s_globalCapital.amountPayable
-- s_yieldTotals.accumulated
+globalCapital.stakedAmount
++ address(this).balance
+- globalLiabilities.rewardsPayable
+- globalLiabilities.redemptionsPayable
+- admin.totalZeroYieldPayable
+- isolatedTotalAssets
 ```
 
-We maintain an off-chain `ledger = Σ(deposits + boosts) − Σ(netWithdrawals +
-completes)` and assert that `totalAssets_final ≈ totalAssets_initial + ledger`.
+`exposeTotalAssets({ treatAsWithdrawal: true })` additionally subtracts current
+and unvested smoothed revenue. The conservation scenarios compare deposits,
+realized reward components, and net withdrawals against these public/harness
+views rather than removed aggregate ledgers.
 
 Fee segments (current config):
 
@@ -128,8 +138,8 @@ Target liquidity `0` forces fees near the top of segment #2.
 ### Delay window behaviour
 
 * `test_ShMonad_DelayWindowDelegationSchedulesTwoEpochsOut`: after a delay-window
-  epoch rollover, a fresh delegation stays scheduled with `deltaEpoch = epoch +
-  2`.
+  epoch rollover, fresh delegations merge in `nextDeltaStake` with
+  `nextDeltaEpoch = epoch + 2`.
 * `test_ShMonad_DelayWindowUndelegateRequiresExtraEpochs`: requests an
   undelegation inside the delay window, verifies the withdrawal ticket is
   deferred by two additional epochs, and proves early withdrawals revert.
@@ -156,14 +166,9 @@ path is exercised on chain.
 ## Running
 
 ```bash
-make simulation-local
-# or directly
-forge test --match-path test/shmonad/scenarios/ComplexScenarios.t.sol
+forge test --match-path test/shmonad/scenarios/ComplexScenariosAccounting.t.sol
+forge test --match-path test/shmonad/scenarios/ComplexScenariosStaking.t.sol
 ```
-
-Set `SIMULATION_VALIDATOR_ASSERTS=false` (for example
-`make simulation-local SIM_VALIDATOR_ASSERTS=false`) to skip the optional
-per-validator assertions and focus purely on the global accounting invariants.
 
 Inspect `TestShMonad` getters (or add temporary logs) to recompute any values
 referenced above.

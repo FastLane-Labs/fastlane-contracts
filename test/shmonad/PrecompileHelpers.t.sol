@@ -32,6 +32,10 @@ contract MockMonadStaking is IMonadStaking {
     bool public revertClaimRewards;
     bool public revertExternalReward;
     bool public revertGetValidator;
+    bool public revertGetDelegator;
+    bool public revertGetWithdrawalRequest;
+    bool public revertGetProposerValId;
+    uint64 public proposerValId;
 
     // Per-valId amounts for claimRewards / withdraw transfers
     mapping(uint64 => uint256) public claimAmountByVal;
@@ -49,6 +53,7 @@ contract MockMonadStaking is IMonadStaking {
     uint256 public withdrawCalls;
     uint256 public claimCalls;
     uint256 public externalRewardCalls;
+    uint256 public getDelegatorCalls;
     uint256 public lastValue;
 
     /* -------------------- admin setters -------------------- */
@@ -105,6 +110,19 @@ contract MockMonadStaking is IMonadStaking {
     // Configure getValidator() behavior in tests
     function setGetValidatorBehavior(bool willRevert) external {
         revertGetValidator = willRevert;
+    }
+
+    function setGetDelegatorBehavior(bool willRevert) external {
+        revertGetDelegator = willRevert;
+    }
+
+    function setGetWithdrawalRequestBehavior(bool willRevert) external {
+        revertGetWithdrawalRequest = willRevert;
+    }
+
+    function setProposerValId(uint64 valId, bool willRevert) external {
+        proposerValId = valId;
+        revertGetProposerValId = willRevert;
     }
 
     function setStakes(uint64 valId, uint256 consensusStake, uint256 snapshotStake) external {
@@ -227,6 +245,8 @@ contract MockMonadStaking is IMonadStaking {
             uint64 nextDeltaEpoch
         )
     {
+        ++getDelegatorCalls;
+        if (revertGetDelegator) revert("getDelegator/revert");
         DelInfo memory info = delegators[valId][delegator];
         stake = info.stake;
         accRewardPerToken = info.lastAccumulator;
@@ -246,6 +266,7 @@ contract MockMonadStaking is IMonadStaking {
         override
         returns (uint256 withdrawalAmount, uint256 accRewardPerToken, uint64 withdrawEpoch)
     {
+        if (revertGetWithdrawalRequest) revert("getWithdrawalRequest/revert");
         WithdrawalRequest memory request = wreq[keccak256(abi.encode(valId, delegator, wid))];
         withdrawalAmount = request.amount;
         accRewardPerToken = request.accumulator;
@@ -276,8 +297,9 @@ contract MockMonadStaking is IMonadStaking {
         return (mockEpoch, mockInDelay);
     }
 
-    function getProposerValId() external pure returns (uint64 val_id) {
-        return 123;
+    function getProposerValId() external view returns (uint64 val_id) {
+        if (revertGetProposerValId) revert("getProposerValId/revert");
+        return proposerValId;
     }
 
     function syscallOnEpochChange(uint64) external {}
@@ -300,7 +322,7 @@ contract PrecompileHelpersHarness is PrecompileHelpers {
         return _claimRewards(valId);
     }
 
-    function call_initiateWithdrawal(uint64 valId, uint128 amount, uint8 wid) external returns (bool, uint128) {
+    function call_initiateWithdrawal(uint64 valId, uint128 amount, uint8 wid) external returns (bool) {
         return _initiateWithdrawal(valId, amount, wid);
     }
 
@@ -336,6 +358,10 @@ contract PrecompileHelpersHarness is PrecompileHelpers {
         return _isValidatorInActiveSet(valId);
     }
 
+    function call_getCurrentValidatorId() external returns (uint64) {
+        return _getCurrentValidatorId();
+    }
+
     // required overrides
     function STAKING_PRECOMPILE() public pure override returns (IMonadStaking) {
         return IMonadStaking(STAKING_ADDR);
@@ -345,11 +371,6 @@ contract PrecompileHelpersHarness is PrecompileHelpers {
 
     function _totalEquity(bool) internal view override returns (uint256) {
         return address(this).balance; // harmless stub for completeness
-    }
-
-    function _validatorIdForCoinbase(address coinbase) internal view override returns (uint64) {
-        // Returns coinbase address in the form of a uint64 for testing
-        return uint64(uint160(coinbase));
     }
 
     receive() external payable {}
@@ -373,6 +394,7 @@ contract PrecompileHelpersTest is Test {
 
         // default epoch
         MockMonadStaking(STAKING_ADDR).setEpoch(100, false);
+        MockMonadStaking(STAKING_ADDR).setProposerValId(123, false);
     }
 
     // Scenario: Successful reward claims return the balance delta emitted by the precompile.
@@ -411,25 +433,126 @@ contract PrecompileHelpersTest is Test {
         assertFalse(success, "reverted claim -> false");
         assertEq(amount, 0, "no delta on failure");
     }
-    
-    // Scenario: Withdrawal initiation retries with the visible stake when the first attempt reverts.
-    // Steps:
-    // 1) Configure the mock to revert on `undelegate` when the requested amount exceeds stake.
-    // 2) Seed the delegator record with a smaller stake to mimic slashing.
-    // 3) Invoke the helper and ensure it retries with the reduced amount, succeeding with that value.
-    function test_initiateWithdrawal_RetryOnPartial() public {
+
+    function test_claimRewards_ReturnsFalseWhenPrecompileReturnsFalse() public {
+        uint64 valId = 89;
+
+        MockMonadStaking(STAKING_ADDR).setClaimRewardsConfig(valId, 0.5 ether, false, false);
+
+        (uint120 amount, bool success) = harness.call_claimRewards(valId);
+
+        assertFalse(success, "false-returning claim should fail");
+        assertEq(amount, 0, "false claim should not report rewards");
+        assertEq(MockMonadStaking(STAKING_ADDR).claimCalls(), 1, "claim should be attempted once");
+    }
+
+    function test_initiateWithdrawal_ReturnsRequestedAmountOnSuccess() public {
+        uint64 valId = 8;
+        uint8 wid = 1;
+        uint128 requested = 4 ether;
+
+        MockMonadStaking(STAKING_ADDR).setUndelegateBehavior(true, false);
+
+        bool success = harness.call_initiateWithdrawal(valId, requested, wid);
+
+        assertTrue(success, "successful undelegate should initiate withdrawal");
+        assertEq(MockMonadStaking(STAKING_ADDR).undelegateCalls(), 1, "undelegate should be attempted once");
+    }
+
+    function test_initiateWithdrawal_ReturnsFalseWhenRequestedAmountRevertsEvenWithVisibleStake() public {
         uint64 valId = 9;
         uint8 wid = 1;
         uint128 requested = 10 ether;
 
-        // First undelegate should revert -> fallback to getDelegator()
         MockMonadStaking(STAKING_ADDR).setUndelegateBehavior(true, true);
-        // Delegator has only 7 ether staked (simulate slashing)
         MockMonadStaking(STAKING_ADDR).setDelegator(valId, address(harness), 7 ether);
 
-        (bool success, uint128 actual) = harness.call_initiateWithdrawal(valId, requested, wid);
-        assertTrue(success, "retry succeeds");
-        assertEq(uint256(actual), 7 ether, "actual equals visible stake");
+        bool success = harness.call_initiateWithdrawal(valId, requested, wid);
+
+        assertFalse(success, "reverted exact withdrawal should fail");
+        assertEq(MockMonadStaking(STAKING_ADDR).undelegateCalls(), 0, "smaller retry should not be attempted");
+        assertEq(MockMonadStaking(STAKING_ADDR).getDelegatorCalls(), 0, "visible stake should not be read");
+    }
+
+    function test_initiateWithdrawal_ReturnsFalseWhenUndelegateReverts() public {
+        uint64 valId = 9;
+        uint8 wid = 2;
+        uint128 requested = 10 ether;
+
+        MockMonadStaking(STAKING_ADDR).setUndelegateBehavior(false, true);
+        MockMonadStaking(STAKING_ADDR).setDelegator(valId, address(harness), 7 ether);
+
+        bool success = harness.call_initiateWithdrawal(valId, requested, wid);
+
+        assertFalse(success, "reverted undelegate should fail");
+        assertEq(MockMonadStaking(STAKING_ADDR).undelegateCalls(), 0, "reverted undelegate should not retry");
+    }
+
+    function test_initiateWithdrawal_ReturnsFalseWhenUndelegateReturnsFalse() public {
+        uint64 valId = 10;
+        uint8 wid = 2;
+
+        MockMonadStaking(STAKING_ADDR).setUndelegateBehavior(false, false);
+
+        bool success = harness.call_initiateWithdrawal(valId, 4 ether, wid);
+
+        assertFalse(success, "false-returning undelegate should fail");
+        assertEq(MockMonadStaking(STAKING_ADDR).undelegateCalls(), 1, "undelegate should be attempted once");
+    }
+
+    function test_initiateWithdrawal_ReturnsFalseWhenUndelegateRevertsWithoutDelegatorRead() public {
+        uint64 valId = 11;
+        uint8 wid = 3;
+
+        MockMonadStaking(STAKING_ADDR).setUndelegateBehavior(true, true);
+        MockMonadStaking(STAKING_ADDR).setGetDelegatorBehavior(true);
+
+        bool success = harness.call_initiateWithdrawal(valId, 4 ether, wid);
+
+        assertFalse(success, "reverted undelegate should fail");
+        assertEq(MockMonadStaking(STAKING_ADDR).getDelegatorCalls(), 0, "delegator fallback should not be used");
+    }
+
+    function test_initiateWithdrawal_ReturnsFalseWhenUndelegateRevertsWithZeroStake() public {
+        uint64 valId = 12;
+        uint8 wid = 4;
+
+        MockMonadStaking(STAKING_ADDR).setUndelegateBehavior(true, true);
+
+        bool success = harness.call_initiateWithdrawal(valId, 4 ether, wid);
+
+        assertFalse(success, "zero visible stake should not be treated as a successful withdrawal");
+        assertEq(MockMonadStaking(STAKING_ADDR).getDelegatorCalls(), 0, "zero stake should not be read as fallback");
+    }
+
+    function test_initiateStaking_ReturnsFalseWhenDelegateReturnsFalse() public {
+        uint64 valId = 13;
+        uint128 amount = 2 ether;
+
+        vm.deal(address(harness), amount);
+        MockMonadStaking(STAKING_ADDR).setDelegateBehavior(false, false);
+
+        (bool success, uint128 actual) = harness.call_initiateStaking(valId, amount);
+
+        assertFalse(success, "false-returning delegate should fail");
+        assertEq(actual, 0, "failed delegate should not report staked amount");
+        assertEq(MockMonadStaking(STAKING_ADDR).delegateCalls(), 1, "delegate should be attempted once");
+        assertEq(MockMonadStaking(STAKING_ADDR).lastValue(), amount, "delegate value should be forwarded");
+    }
+
+    function test_initiateStaking_ReturnsFalseWhenDelegateReverts() public {
+        uint64 valId = 14;
+        uint128 amount = 2 ether;
+
+        vm.deal(address(harness), amount);
+        MockMonadStaking(STAKING_ADDR).setDelegateBehavior(true, true);
+
+        (bool success, uint128 actual) = harness.call_initiateStaking(valId, amount);
+
+        assertFalse(success, "reverting delegate should fail");
+        assertEq(actual, 0, "reverted delegate should not report staked amount");
+        assertEq(MockMonadStaking(STAKING_ADDR).delegateCalls(), 0, "revert happens before call accounting");
+        assertEq(address(harness).balance, amount, "reverted delegate should keep funds in harness");
     }
 
     // Scenario: Failed withdrawals surface delay information via `getWithdrawalRequest`.
@@ -452,6 +575,34 @@ contract PrecompileHelpersTest is Test {
         assertFalse(ok, "withdraw fails");
         assertTrue(delayed, "request is delayed");
         assertEq(uint256(amt), 3.3 ether, "amount read from request");
+    }
+
+    function test_completeWithdrawal_FalseReturnReadsPendingRequest() public {
+        uint64 valId = 15;
+        uint8 wid = 5;
+
+        MockMonadStaking(STAKING_ADDR).setWithdrawConfig(valId, 0, false, false);
+        MockMonadStaking(STAKING_ADDR).setWithdrawalRequest(valId, address(harness), wid, 1.4 ether, 205);
+
+        (uint128 amt, bool ok, bool delayed) = harness.call_completeWithdrawal(valId, wid);
+
+        assertFalse(ok, "false-returning withdraw should fail");
+        assertTrue(delayed, "pending request should be surfaced as delayed");
+        assertEq(uint256(amt), 1.4 ether, "amount should be read from pending request");
+    }
+
+    function test_completeWithdrawal_FalseReturnHandlesUnreadableRequest() public {
+        uint64 valId = 16;
+        uint8 wid = 6;
+
+        MockMonadStaking(STAKING_ADDR).setWithdrawConfig(valId, 0, false, false);
+        MockMonadStaking(STAKING_ADDR).setGetWithdrawalRequestBehavior(true);
+
+        (uint128 amt, bool ok, bool delayed) = harness.call_completeWithdrawal(valId, wid);
+
+        assertFalse(ok, "false-returning withdraw should fail");
+        assertFalse(delayed, "unreadable request should not be marked delayed");
+        assertEq(amt, 0, "unreadable request should return zero amount");
     }
 
     // Scenario: Successful withdrawals return the received transfer amount.
@@ -542,6 +693,36 @@ contract PrecompileHelpersTest is Test {
         assertEq(MockMonadStaking(STAKING_ADDR).externalRewardCalls(), 1, "only one externalReward call expected");
     }
 
+    function test_sendRewards_ReturnsFalseWhenExternalRewardReturnsFalse() public {
+        uint64 valId = 89;
+        uint256 amount = MIN_VALIDATOR_DEPOSIT + 1;
+
+        vm.deal(address(harness), amount);
+        MockMonadStaking(STAKING_ADDR).setExternalRewardBehavior(false, false);
+
+        (bool ok, uint120 sent) = harness.call_sendRewards(valId, uint128(amount));
+
+        assertFalse(ok, "first false externalReward should fail");
+        assertEq(sent, 0, "no amount is counted when first send reports false");
+        assertEq(MockMonadStaking(STAKING_ADDR).externalRewardCalls(), 1, "externalReward should be attempted");
+        assertEq(MockMonadStaking(STAKING_ADDR).lastValue(), amount, "attempted value should be forwarded");
+    }
+
+    function test_sendRewards_ReturnsFalseWhenExternalRewardReverts() public {
+        uint64 valId = 90;
+        uint256 amount = MIN_VALIDATOR_DEPOSIT + 1;
+
+        vm.deal(address(harness), amount);
+        MockMonadStaking(STAKING_ADDR).setExternalRewardBehavior(true, true);
+
+        (bool ok, uint120 sent) = harness.call_sendRewards(valId, uint128(amount));
+
+        assertFalse(ok, "first reverting externalReward should fail");
+        assertEq(sent, 0, "no amount is counted on revert");
+        assertEq(MockMonadStaking(STAKING_ADDR).externalRewardCalls(), 0, "revert happens before call accounting");
+        assertEq(address(harness).balance, amount, "reverted send should keep funds in harness");
+    }
+
     // Scenario: Epoch helpers mirror the precompile view and adjust for delay periods.
     // Steps:
     // 1) Set the mock to a normal epoch and confirm the helpers return raw values with no delay.
@@ -590,5 +771,19 @@ contract PrecompileHelpersTest is Test {
         MockMonadStaking(STAKING_ADDR).setGetValidatorBehavior(true);
         assertFalse(harness.call_isValidatorInActiveSet(valId), "revert -> inactive");
         MockMonadStaking(STAKING_ADDR).setGetValidatorBehavior(false);
+    }
+
+    function test_getCurrentValidatorId_ReturnsProposerWhenNonzero() public {
+        MockMonadStaking(STAKING_ADDR).setProposerValId(456, false);
+
+        assertEq(harness.call_getCurrentValidatorId(), 456, "nonzero proposer id should pass through");
+    }
+
+    function test_getCurrentValidatorId_ReturnsUnknownWhenZeroOrRevert() public {
+        MockMonadStaking(STAKING_ADDR).setProposerValId(0, false);
+        assertEq(harness.call_getCurrentValidatorId(), UNKNOWN_VAL_ID, "zero proposer id should map to unknown");
+
+        MockMonadStaking(STAKING_ADDR).setProposerValId(456, true);
+        assertEq(harness.call_getCurrentValidatorId(), UNKNOWN_VAL_ID, "reverting proposer lookup should map to unknown");
     }
 }

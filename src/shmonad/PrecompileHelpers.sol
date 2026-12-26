@@ -15,7 +15,6 @@ import {
     STAKING_GAS_CLAIM_REWARDS,
     STAKING_GAS_EXTERNAL_REWARD,
     STAKING_GAS_GET_WITHDRAWAL_REQUEST,
-    STAKING_GAS_GET_DELEGATOR,
     STAKING_GAS_DELEGATE,
     STAKING_GAS_UNDELEGATE,
     STAKING_GAS_WITHDRAW,
@@ -53,51 +52,19 @@ abstract contract PrecompileHelpers {
         uint8 withdrawalId
     )
         internal
-        returns (bool success, uint128)
+        returns (bool success)
     {
-        uint256 _withdrawalAmount = uint256(withdrawalAmount);
         try STAKING_PRECOMPILE().undelegate{ gas: STAKING_GAS_UNDELEGATE + STAKING_GAS_BUFFER }(
-            valId, _withdrawalAmount, withdrawalId
-        ) returns (bool precompileSuccess) {
-            if (!precompileSuccess) {
-                return (false, 0);
-            }
-            return (true, withdrawalAmount);
+            valId, withdrawalAmount, withdrawalId
+        ) returns (
+            bool precompileSuccess
+        ) {
+            return precompileSuccess;
         } catch {
-            try STAKING_PRECOMPILE().getDelegator{ gas: STAKING_GAS_GET_DELEGATOR + STAKING_GAS_BUFFER }(
-                valId, address(this)
-            ) returns (uint256 stake, uint256, uint256, uint256, uint256, uint64, uint64) {
-                if (stake > 0) {
-                    if (stake < _withdrawalAmount) {
-                        // NOTE: Ideally we would never reach this point, but we should aim to handle it so that we can
-                        // handle emergency Monad hard forks that
-                        // impact staking and that occur faster than our upgrade window will allow us to upgrade ShMonad
-                        // source code. The most likely
-                        // scenario is handling slashing.
-                        _withdrawalAmount = stake;
-                        try STAKING_PRECOMPILE().undelegate{ gas: STAKING_GAS_UNDELEGATE + STAKING_GAS_BUFFER }(
-                            valId, _withdrawalAmount, withdrawalId
-                        ) returns (bool retrySuccess) {
-                            if (!retrySuccess) {
-                                return (false, 0);
-                            }
-                            return (true, _withdrawalAmount.toUint128());
-                        } catch {
-                            // Pass - If we cant withdraw our staked amount, consider it a failure.
-                        }
-                    } else {
-                        // Pass - If we cant withdraw our staked amount, consider it a failure.
-                    }
-                } else {
-                    // Count it as a success if we're seeing a zero balance because hey at least we can see it. Silver
-                    // lining.
-                    return (true, 0);
-                }
-            } catch {
-                // Pass - count it as a faillure because we can't even see our delegation
-            }
+            // Monad does not currently support staking principal slashing. If the exact withdrawal cannot be
+            // initiated, callers requeue the full amount instead of retrying a smaller visible delegation balance.
+            return false;
         }
-        return (false, 0);
     }
 
     function _initiateStaking(
@@ -113,7 +80,9 @@ abstract contract PrecompileHelpers {
         if (stakingAmount > DUST_THRESHOLD) {
             try STAKING_PRECOMPILE().delegate{ value: stakingAmount, gas: STAKING_GAS_DELEGATE + STAKING_GAS_BUFFER }(
                 valId
-            ) returns (bool precompileSuccess) {
+            ) returns (
+                bool precompileSuccess
+            ) {
                 if (!precompileSuccess) {
                     return (false, 0);
                 }
@@ -134,13 +103,19 @@ abstract contract PrecompileHelpers {
         returns (uint128 withdrawalAmount, bool success, bool delayed)
     {
         uint256 _balance = address(this).balance;
-        try STAKING_PRECOMPILE().withdraw{ gas: STAKING_GAS_WITHDRAW + STAKING_GAS_BUFFER }(valId, withdrawalId)
-        returns (bool precompileSuccess) {
+        try STAKING_PRECOMPILE().withdraw{ gas: STAKING_GAS_WITHDRAW + STAKING_GAS_BUFFER }(
+            valId, withdrawalId
+        ) returns (
+            bool precompileSuccess
+        ) {
             if (!precompileSuccess) {
                 // Precompile rejected the withdrawal, check if it's delayed
-                try STAKING_PRECOMPILE().getWithdrawalRequest{
-                    gas: STAKING_GAS_GET_WITHDRAWAL_REQUEST + STAKING_GAS_BUFFER
-                }(valId, address(this), withdrawalId) returns (uint256 amountRaw, uint256, uint64) {
+                try STAKING_PRECOMPILE()
+                .getWithdrawalRequest{ gas: STAKING_GAS_GET_WITHDRAWAL_REQUEST + STAKING_GAS_BUFFER }(
+                    valId, address(this), withdrawalId
+                ) returns (
+                    uint256 amountRaw, uint256, uint64
+                ) {
                     if (amountRaw > 0) delayed = true;
                     withdrawalAmount = amountRaw.toUint128();
                 } catch {
@@ -151,9 +126,12 @@ abstract contract PrecompileHelpers {
             withdrawalAmount = (address(this).balance - _balance).toUint128();
             success = true;
         } catch {
-            try STAKING_PRECOMPILE().getWithdrawalRequest{ gas: STAKING_GAS_GET_WITHDRAWAL_REQUEST + STAKING_GAS_BUFFER }(
+            try STAKING_PRECOMPILE()
+            .getWithdrawalRequest{ gas: STAKING_GAS_GET_WITHDRAWAL_REQUEST + STAKING_GAS_BUFFER }(
                 valId, address(this), withdrawalId
-            ) returns (uint256 amountRaw, uint256, uint64) {
+            ) returns (
+                uint256 amountRaw, uint256, uint64
+            ) {
                 if (amountRaw > 0) delayed = true;
                 withdrawalAmount = amountRaw.toUint128();
             } catch {
@@ -186,10 +164,12 @@ abstract contract PrecompileHelpers {
         while (_remaining >= MIN_VALIDATOR_DEPOSIT) {
             uint256 _amountToSend = _remaining > MAX_EXTERNAL_REWARD ? MAX_EXTERNAL_REWARD : _remaining;
 
-            try STAKING_PRECOMPILE().externalReward{
-                value: _amountToSend,
-                gas: STAKING_GAS_EXTERNAL_REWARD + STAKING_GAS_BUFFER
-            }(valId) returns (bool precompileSuccess) {
+            try STAKING_PRECOMPILE()
+            .externalReward{ value: _amountToSend, gas: STAKING_GAS_EXTERNAL_REWARD + STAKING_GAS_BUFFER }(
+                valId
+            ) returns (
+                bool precompileSuccess
+            ) {
                 if (!precompileSuccess) {
                     // Unreachable in production (precompile returns true or reverts), but keep this to preserve
                     // partial-send accounting if a later iteration reports false after earlier chunks succeeded.
@@ -210,13 +190,28 @@ abstract contract PrecompileHelpers {
         return (true, amountSent);
     }
 
-    function _getStakeInfo(uint64 valId) internal returns (uint256 activeStake, uint256 pendingDeposits) {
+    function _getStakeInfo(uint64 valId)
+        internal
+        returns (
+            bool readSucceeded,
+            uint256 activeStake,
+            uint256 pendingDeposits,
+            uint64 deltaEpoch,
+            uint64 nextDeltaEpoch
+        )
+    {
         try STAKING_PRECOMPILE().getDelegator(valId, address(this)) returns (
-            uint256 _stake, uint256, uint256, uint256 _deltaStake, uint256 _nextDeltaStake, uint64, uint64
+            uint256 _stake,
+            uint256,
+            uint256,
+            uint256 _deltaStake,
+            uint256 _nextDeltaStake,
+            uint64 _deltaEpoch,
+            uint64 _nextDeltaEpoch
         ) {
-            return (_stake, _deltaStake + _nextDeltaStake);
+            return (true, _stake, _deltaStake + _nextDeltaStake, _deltaEpoch, _nextDeltaEpoch);
         } catch {
-            return (0, 0);
+            return (false, 0, 0, 0, 0);
         }
     }
 
@@ -231,18 +226,22 @@ abstract contract PrecompileHelpers {
     }
 
     function _getEpoch() internal returns (uint64) {
-        (uint64 _epoch,) = STAKING_PRECOMPILE().getEpoch();
+        (uint64 _epoch,) = _getEpochInfo();
         return _epoch;
     }
 
+    function _getEpochInfo() internal returns (uint64 epoch, bool inEpochDelayPeriod) {
+        return STAKING_PRECOMPILE().getEpoch();
+    }
+
     function _getEpochBarrierAdj() internal returns (uint64) {
-        (uint64 _epoch, bool __inEpochDelayPeriod) = STAKING_PRECOMPILE().getEpoch();
+        (uint64 _epoch, bool __inEpochDelayPeriod) = _getEpochInfo();
         if (__inEpochDelayPeriod) ++_epoch;
         return _epoch;
     }
 
     function _inEpochDelayPeriod() internal returns (bool) {
-        (, bool __inEpochDelayPeriod) = STAKING_PRECOMPILE().getEpoch();
+        (, bool __inEpochDelayPeriod) = _getEpochInfo();
         return __inEpochDelayPeriod;
     }
 
@@ -250,6 +249,12 @@ abstract contract PrecompileHelpers {
     /// @dev Uses snapshot stake during the epoch delay window, otherwise consensus stake
     function _isValidatorInActiveSet(uint64 valId) internal returns (bool) {
         bool inDelay = _inEpochDelayPeriod();
+        return _isValidatorInActiveSet(valId, inDelay);
+    }
+
+    /// @notice Returns whether a validator is in the active set for a known epoch phase.
+    /// @dev Callers that already loaded epoch information can avoid a second getEpoch precompile call.
+    function _isValidatorInActiveSet(uint64 valId, bool inDelay) internal returns (bool) {
         try STAKING_PRECOMPILE().getValidator(valId) returns (
             address,
             uint64,
@@ -285,6 +290,7 @@ abstract contract PrecompileHelpers {
         } catch {
             return uint64(UNKNOWN_VAL_ID);
         }
+        return uint64(UNKNOWN_VAL_ID);
     }
 
     // ================================================== //
@@ -297,5 +303,4 @@ abstract contract PrecompileHelpers {
     modifier expectsRewards() virtual;
 
     function _totalEquity(bool deductRecentRevenue) internal view virtual returns (uint256);
-    function _validatorIdForCoinbase(address coinbase) internal view virtual returns (uint64);
 }

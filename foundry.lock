@@ -12,15 +12,15 @@
     }
   },
   "lib/forge-std": {
-    "rev": "bf909b22fa55e244796dfa920c9639fdffa1c545"
+    "rev": "f46d8301cf732f4f83846565aa475628265e51e0"
   },
   "lib/openzeppelin-contracts": {
     "rev": "48bd2864c6c696bf424ee0e2195f2d72ddd1a86c"
   },
   "lib/openzeppelin-contracts-upgradeable": {
-    "rev": "7e1007d923edfddbb7d30ddf317f2fb52cde17be"
+    "rev": "6b9adf75b0048bfd320d9ad102240514e0f12735"
   },
   "lib/solady": {
-    "rev": "73f13dd1483707ef6b4d16cb0543570b7e1715a8"
+    "rev": "acd959aa4bd04720d640bf4e6a5c71037510cc4b"
   }
 }

@@ -207,6 +207,9 @@ interface IERC4626Custom {
      *
      * Note that some implementations will require pre-requesting to the Vault before a withdrawal may be performed.
      * Those methods should be performed separately.
+     *
+     * @dev This ERC4626-compatible entrypoint does not enforce a caller-provided maximum shares-burned bound. If
+     * callers or integrations rely on a prior preview, `withdrawWithSlippageProtection` is safer.
      */
     function withdraw(uint256 assets, address receiver, address owner) external returns (uint256 shares);
 
@@ -265,6 +268,9 @@ interface IERC4626Custom {
      *
      * NOTE: some implementations will require pre-requesting to the Vault before a withdrawal may be performed.
      * Those methods should be performed separately.
+     *
+     * @dev This ERC4626-compatible entrypoint does not enforce a caller-provided minimum assets-out bound. If callers
+     * or integrations rely on a prior preview, `redeemWithSlippageProtection` is safer.
      */
     function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
 

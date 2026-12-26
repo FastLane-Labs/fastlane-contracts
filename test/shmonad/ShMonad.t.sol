@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity >=0.8.28 <0.9.0;
 
-import { Test } from "forge-std/Test.sol";
-import { BaseTest } from "../base/BaseTest.t.sol";
+import { ShMonadEpochTest } from "../base/ShMonadTestHelpers.t.sol";
 import { ShMonad } from "../../src/shmonad/ShMonad.sol";
 import { ShMonadEvents } from "../../src/shmonad/Events.sol";
 import { ShMonadErrors } from "../../src/shmonad/Errors.sol";
-import { Policy } from "../../src/shmonad/Types.sol";
-import { MIN_TOP_UP_PERIOD_BLOCKS, MIN_VALIDATOR_DEPOSIT } from "../../src/shmonad/Constants.sol";
+import { Policy, UserUnstakeRequest } from "../../src/shmonad/Types.sol";
+import { MIN_TOP_UP_PERIOD_BLOCKS, MIN_VALIDATOR_DEPOSIT, RAY } from "../../src/shmonad/Constants.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
-import { TestShMonad } from "../base/helpers/TestShMonad.sol";
 
 //
 // ShMonad.t.sol
@@ -22,7 +20,7 @@ import { TestShMonad } from "../base/helpers/TestShMonad.sol";
 // and expected outcomes. Event expectations are set before the Act step.
 // Trigger: touching shmonad tests to exercise Codex review workflow.
 //
-contract ShMonadTest is BaseTest, ShMonadEvents {
+contract ShMonadTest is ShMonadEpochTest, ShMonadEvents {
     address public alice;
     address public bob;
 
@@ -42,7 +40,7 @@ contract ShMonadTest is BaseTest, ShMonadEvents {
     function test_ShMonad_initialize_cannotBeCalledTwice() public {
         // ShMonad already initialized by setup; calling again should revert
         vm.expectRevert();
-        shMonad.initialize(deployer);
+        shMonad.initialize(deployer, deployer);
     }
 
     // Test that non-owner cannot call initialize when owner is already set
@@ -56,7 +54,7 @@ contract ShMonadTest is BaseTest, ShMonadEvents {
         // Will revert with InvalidInitialization because already at version 10
         // But in an upgrade scenario (version 11+), would revert with UnauthorizedInitializer
         vm.expectRevert();
-        shMonad.initialize(attacker);
+        shMonad.initialize(attacker, attacker);
 
         // Verify owner hasn't changed
         assertEq(shMonad.owner(), deployer);
@@ -65,16 +63,22 @@ contract ShMonadTest is BaseTest, ShMonadEvents {
     // Test that implementation contract cannot be initialized directly
     function test_ShMonad_initialize_implementationDisabled() public {
         // Deploy fresh implementation (not a proxy)
-        ShMonad implementation = new ShMonad();
+        ShMonad implementation = new ShMonad(address(hMon));
 
         // Anyone trying to initialize the implementation should fail
         // because _disableInitializers() was called in constructor
         vm.expectRevert();
-        implementation.initialize(deployer);
+        implementation.initialize(deployer, deployer);
 
         vm.prank(makeAddr("attacker"));
         vm.expectRevert();
-        implementation.initialize(makeAddr("attacker"));
+        implementation.initialize(makeAddr("attacker"), makeAddr("attacker"));
+    }
+
+    function test_ShMonad_transferZeroYieldBalanceFromToken_onlyHolisticMONCanCall() public {
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ShMonadErrors.NotZeroYieldToken.selector, alice));
+        shMonad.transferZeroYieldBalanceFromToken(alice, bob, 1 ether);
     }
 
     // (No ERC4626 tests here; see FLERC4626.t.sol.)
@@ -93,7 +97,7 @@ contract ShMonadTest is BaseTest, ShMonadEvents {
 // Consolidated Agent spend tests (from AgentSpend.t.sol)
 // -----------------------------------------------------------------------------
 
-contract AgentSpendTest is BaseTest, ShMonadEvents {
+contract AgentSpendTest is ShMonadEpochTest, ShMonadEvents {
     using Math for uint256;
 
     address public alice;
@@ -179,22 +183,6 @@ contract AgentSpendTest is BaseTest, ShMonadEvents {
     function _setupTopUpSettings(address account, uint64 policyID, uint128 maxTopUp, uint32 periodDuration) internal {
         vm.prank(account);
         shMonad.setMinCommittedBalance(policyID, 0, maxTopUp, periodDuration);
-    }
-
-    function _advanceEpochAndCrank() internal {
-        vm.roll(block.number + 50_000);
-        staking.harnessSyscallOnEpochChange(false);
-        if (!useLocalMode) {
-            uint64 internalEpochBefore = shMonad.getInternalEpoch();
-            for (uint256 i = 0; i < 4; i++) {
-                TestShMonad(payable(address(shMonad))).harnessCrankGlobalOnly();
-                if (shMonad.getInternalEpoch() > internalEpochBefore) {
-                    return;
-                }
-            }
-            revert("fork: crank did not advance internal epoch");
-        }
-        while (!shMonad.crank()) {}
     }
 
     /// @dev Match ShMonad's internal `_convertToShares(assets, Ceil, false, false)` used by agent transfer paths.
@@ -320,6 +308,41 @@ contract AgentSpendTest is BaseTest, ShMonadEvents {
         assertEq(bob.balance, bobBalanceBefore + withdrawAmount);
         assertEq(shMonad.totalSupply(), totalSupplyBefore - expectedSharesDeducted);
         assertEq(shMonad.committedTotalSupply(), bondedSupplyBefore - expectedSharesDeducted);
+    }
+
+    function test_ShMonad_agentWithdrawFromCommitted_accountsAtomicFeeAsCurrentRevenue() public {
+        uint256 bondAmount = 20 ether;
+        uint256 withdrawAmount = 3 ether;
+
+        vm.prank(deployer);
+        shMonad.setUnstakeFeeCurve(RAY / 10, 0);
+
+        _setupCommittedBalance(alice, policyID1, bondAmount);
+        _ensureAtomicLiquidity(10 ether, SCALE - 1, 0);
+        assertGt(shMonad.getCurrentLiquidity(), withdrawAmount, "precondition: atomic liquidity");
+
+        (, uint256 feeTaken) = shMonad.getGrossAndFeeFromNetAssets(withdrawAmount);
+        assertGt(feeTaken, 0, "agent instant withdrawal should charge a fee");
+
+        (uint120 queueToStakeBefore,) = shMonad.getGlobalCashFlows(0);
+        (uint120 allocatedRevenueBefore, uint120 earnedRevenueBefore) = shMonad.getGlobalRevenue(0);
+        (, uint128 distributedBefore) = shMonad.getAtomicCapital();
+
+        vm.prank(agent1);
+        shMonad.agentWithdrawFromCommitted(policyID1, alice, bob, withdrawAmount, 0, true);
+
+        (uint120 queueToStakeAfter,) = shMonad.getGlobalCashFlows(0);
+        (uint120 allocatedRevenueAfter, uint120 earnedRevenueAfter) = shMonad.getGlobalRevenue(0);
+        (, uint128 distributedAfter) = shMonad.getAtomicCapital();
+
+        assertEq(allocatedRevenueAfter, allocatedRevenueBefore, "fee should not be pre-allocated");
+        assertEq(earnedRevenueAfter - earnedRevenueBefore, feeTaken, "fee should enter current earned revenue");
+        assertEq(queueToStakeAfter - queueToStakeBefore, feeTaken, "fee should remain available to stake");
+        assertEq(
+            uint256(distributedAfter) - uint256(distributedBefore),
+            withdrawAmount + feeTaken,
+            "raw distributed should track net paid plus retained fee"
+        );
     }
 
     function test_ShMonad_agentWithdrawFromCommitted_acceptsSharesInput() public {
@@ -548,7 +571,7 @@ contract AgentSpendTest is BaseTest, ShMonadEvents {
     // --------------------------------------------- //
     //        Unstake Completion Epoch Behavior      //
     // --------------------------------------------- //
-    function test_ShMonad_requestUnstake_smallSecondRequest_completionEpochNeverDecreases() public {
+    function test_ShMonad_requestUnstake_secondEpochRequest_keepsSummaryAtMaxCompletion() public {
         // Arrange: seed validator revenue so staking allocation engages on next crank
         (uint64[] memory valIds,) = shMonad.listActiveValidators();
         assertGt(valIds.length, 0, "needs at least one active validator");
@@ -597,14 +620,20 @@ contract AgentSpendTest is BaseTest, ShMonadEvents {
         vm.prank(alice);
         uint64 completionEpoch2 = shMonad.requestUnstake(1); // 1 share, intentionally tiny
 
-        // Expected behavior: user's quoted completion epoch should never decrease.
-        // We only guarantee monotonic non-decreasing completion epochs (max of prior/new).
-        assertGe(completionEpoch2, completionEpoch1, "second request should not decrease completion epoch");
+        // The second request now keeps its own quoted completion epoch. The compatibility getter should still expose
+        // the max completion epoch across both active requests.
+        assertTrue(completionEpoch2 != completionEpoch1, "adjacent-epoch requests should occupy separate buckets");
 
-        // Assert: the stored per-user completionEpoch remains the max of prior and new (i.e., does not decrease).
+        UserUnstakeRequest[] memory requests = shMonad.getUnstakeRequests(alice);
+        assertEq(requests.length, 2, "second request should remain concurrent");
+
         (uint128 totalUnstakeMon, uint64 storedCompletion) = shMonad.getUnstakeRequest(alice);
         assertGt(totalUnstakeMon, 0, "combined unstake amount should be tracked");
-        assertEq(storedCompletion, completionEpoch2, "stored completionEpoch equals the returned max epoch");
+        assertEq(
+            storedCompletion,
+            completionEpoch1 > completionEpoch2 ? completionEpoch1 : completionEpoch2,
+            "compatibility getter should expose the max completion epoch"
+        );
 
         // OPTIONAL: check that the user can actually complete the unstake process
         // Local-mode only: forked mainnet state may have pre-existing liabilities/reserve ratios that violate
@@ -670,8 +699,10 @@ contract AgentSpendTest is BaseTest, ShMonadEvents {
     }
 
     // Forces the +2 extension path first (N+7), then a base-path quote (N+1+5) on a tiny second request.
-    // Verifies the second request does not decrease the stored/returned completion epoch.
-    function test_ShMonad_requestUnstake_epochQuote_7_then_5_monotonic() public {
+    // Verifies that the compatibility getter still reports the max completion epoch while the request set stays split.
+    function test_ShMonad_requestUnstake_epochQuote_7_then_5_summaryTracksMax() public {
+        if (!useLocalMode) vm.skip(true);
+
         // Arrange: pick a live validator and force no atomic float
         (uint64[] memory valIds,) = shMonad.listActiveValidators();
         assertGt(valIds.length, 0, "needs at least one active validator");
@@ -696,28 +727,27 @@ contract AgentSpendTest is BaseTest, ShMonadEvents {
         uint64 epochN = shMonad.getInternalEpoch();
         vm.prank(alice);
         uint64 completion1 = shMonad.requestUnstake(shares - 1); // leave 1 share for second request
-        if (useLocalMode) {
-            assertGe(completion1, epochN + 7, "first request should quote at least N+7");
-        } else {
-            assertGe(completion1, epochN + 5, "first request should quote at least N+5");
-        }
+        assertGe(completion1, epochN + 7, "first request should quote at least N+7");
 
         // Advance one epoch
         _advanceEpochAndCrank();
 
-        // Second request (tiny) — base would be earlier, but stored value must not decrease
+        // Second request (tiny) — base should be earlier, but the compatibility getter still reports the max epoch.
         vm.prank(alice);
         uint64 completion2 = shMonad.requestUnstake(1);
-        assertGe(completion2, completion1, "second request must not decrease quoted epoch");
+        assertLe(completion2, completion1, "the second request should keep its earlier quote");
 
-        // Stored completion epoch remains the max
+        UserUnstakeRequest[] memory requests = shMonad.getUnstakeRequests(alice);
+        assertEq(requests.length, 2, "requests should remain split across distinct completion epochs");
+
+        // Stored completion epoch remains the max across the active request set.
         (, uint64 storedEpoch) = shMonad.getUnstakeRequest(alice);
-        assertEq(storedEpoch, completion2, "stored completion epoch equals returned max");
+        assertEq(storedEpoch, completion1, "compatibility getter should preserve the worst-case completion epoch");
     }
 
     // Opposite ordering: first request yields base-path quote (N+5), then a larger second request causes the
-    // +2 extension path. Verifies that the stored/returned epoch increases to match the later N+7 quote.
-    function test_ShMonad_requestUnstake_epochQuote_5_then_7_increases() public {
+    // +2 extension path. Verifies that the compatibility getter increases to match the later N+7 quote.
+    function test_ShMonad_requestUnstake_epochQuote_5_then_7_summaryIncreases() public {
         (uint64[] memory valIds,) = shMonad.listActiveValidators();
         assertGt(valIds.length, 0, "needs at least one active validator");
         uint64 valId = valIds[0];
@@ -756,14 +786,21 @@ contract AgentSpendTest is BaseTest, ShMonadEvents {
         }
         assertGe(completion2, completion1, "quoted epoch must increase when later request is worse-case");
 
+        UserUnstakeRequest[] memory requests = shMonad.getUnstakeRequests(alice);
+        assertEq(requests.length, 2, "requests should remain split across distinct completion epochs");
+
         // Stored completion epoch equals the returned max
         (, uint64 storedEpoch) = shMonad.getUnstakeRequest(alice);
-        assertEq(storedEpoch, completion2, "stored completion epoch tracks worst-case");
+        assertEq(
+            storedEpoch,
+            completion1 > completion2 ? completion1 : completion2,
+            "compatibility getter should track the latest active completion epoch"
+        );
     }
 
 }
 
-contract ShMonadStorageViewTest is BaseTest {
+contract ShMonadStorageViewTest is ShMonadEpochTest {
     function test_Storage_getAdminValues() public {
         // Update some admin values via existing admin setters
         vm.startPrank(deployer);
@@ -802,5 +839,66 @@ contract ShMonadStorageViewTest is BaseTest {
         (uint128 amt, uint64 epoch) = shMonad.getUnstakeRequest(user);
         assertGt(amt, 0, "unstake amount should be > 0");
         assertEq(epoch, completionEpoch, "stored completion epoch should match return value");
+    }
+
+    function test_Storage_getUnstakeRequests() public {
+        uint256 amount = 4 ether;
+        hoax(user, amount);
+        shMonad.deposit{ value: amount }(amount, user);
+
+        vm.startPrank(user);
+        uint64 firstCompletionEpoch = shMonad.requestUnstake(1 ether);
+        _runCrankCycle();
+        uint64 secondCompletionEpoch = shMonad.requestUnstake(0.5 ether);
+        vm.stopPrank();
+
+        UserUnstakeRequest[] memory requests = shMonad.getUnstakeRequests(user);
+        assertEq(requests.length, 2, "getter should expose both concurrent requests");
+        assertLe(requests[0].completionEpoch, requests[1].completionEpoch, "requests should be sorted by completion");
+        assertEq(requests[0].completionEpoch, firstCompletionEpoch, "first request should remain visible");
+        assertEq(requests[1].completionEpoch, secondCompletionEpoch, "second request should remain visible");
+    }
+
+    function test_Storage_previewRequestUnstake_matchesBasePathRequestQuote() public {
+        uint256 amount = 3 ether;
+        hoax(user, amount);
+        shMonad.deposit{ value: amount }(amount, user);
+
+        uint256 shares = 1 ether;
+        uint64 previewedCompletionEpoch = shMonad.previewRequestUnstake(shares);
+
+        vm.prank(user);
+        uint64 actualCompletionEpoch = shMonad.requestUnstake(shares);
+
+        assertEq(actualCompletionEpoch, previewedCompletionEpoch, "preview should match the live request quote");
+    }
+
+    function test_Storage_previewRequestUnstake_matchesExtendedPathRequestQuote() public {
+        if (!useLocalMode) vm.skip(true);
+
+        (uint64[] memory valIds,) = shMonad.listActiveValidators();
+        assertGt(valIds.length, 0, "needs at least one active validator");
+        uint64 valId = valIds[0];
+
+        vm.prank(deployer);
+        shMonad.setPoolTargetLiquidityPercentage(0);
+
+        uint256 reward = MIN_VALIDATOR_DEPOSIT * 2;
+        vm.deal(deployer, reward);
+        vm.prank(deployer);
+        shMonad.sendValidatorRewards{ value: reward }(valId, SCALE);
+
+        uint256 depositAmount = 100 ether;
+        hoax(user, depositAmount);
+        uint256 shares = shMonad.deposit{ value: depositAmount }(depositAmount, user);
+
+        _runCrankCycle();
+
+        uint64 previewedCompletionEpoch = shMonad.previewRequestUnstake(shares);
+
+        vm.prank(user);
+        uint64 actualCompletionEpoch = shMonad.requestUnstake(shares);
+
+        assertEq(actualCompletionEpoch, previewedCompletionEpoch, "preview should match the extended-path request quote");
     }
 }

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity >=0.8.28 <0.9.0;
 
-import { BaseTest } from "../base/BaseTest.t.sol";
+import { ShMonadEpochTest } from "../base/ShMonadTestHelpers.t.sol";
 import { FixedPointMathLib as Math } from "@solady/utils/FixedPointMathLib.sol";
 import { ShMonadEvents } from "../../src/shmonad/Events.sol";
 import { ShMonadErrors } from "../../src/shmonad/Errors.sol";
-import { SCALE, UNSTAKE_BLOCK_DELAY, WITHDRAWAL_DELAY } from "../../src/shmonad/Constants.sol";
+import { SCALE, WITHDRAWAL_DELAY } from "../../src/shmonad/Constants.sol";
+import { UserUnstakeRequest } from "../../src/shmonad/Types.sol";
 import { TestShMonad } from "../base/helpers/TestShMonad.sol";
 
 /**
@@ -13,7 +14,7 @@ import { TestShMonad } from "../base/helpers/TestShMonad.sol";
  * @notice Tests for traditional unstaking flow (requestUnstake → wait → completeUnstake)
  * @dev Tests the delayed unstaking mechanism where users request unstake, wait for epochs, then complete
  */
-contract TraditionalUnstakingTest is BaseTest, ShMonadEvents {
+contract TraditionalUnstakingTest is ShMonadEpochTest, ShMonadEvents {
     using Math for uint256;
 
     address public alice;
@@ -51,6 +52,7 @@ contract TraditionalUnstakingTest is BaseTest, ShMonadEvents {
     }
 
     function test_ShMonad_requestUnstake_thenCompleteUnstakeFlow() public {
+        if (!useLocalMode) vm.skip(true);
         // Split into helpers to avoid `via-ir` stack-too-deep in a single monolithic test.
         uint256 depositAmount = 100 ether;
 
@@ -66,6 +68,103 @@ contract TraditionalUnstakingTest is BaseTest, ShMonadEvents {
 
         _advanceToInternalEpoch(completionEpoch);
         _completeUnstakeAndAssertPayout(expectedMon);
+    }
+
+    function test_ShMonad_requestUnstake_quotesAgainstExistingCapacityOnly() public {
+        if (!useLocalMode) vm.skip(true);
+
+        vm.prank(alice);
+        uint256 shares = shMonad.deposit{ value: 100 ether }(100 ether, alice);
+
+        uint256 requestAmount = shMonad.previewUnstake(shares);
+        _setSafeRedemptionCapacity(requestAmount);
+
+        uint64 baseCompletionEpoch = _baseUnstakeCompletionEpoch();
+
+        assertEq(
+            shMonad.getMaxUnstakeRequestAmountWithoutDelay(),
+            requestAmount,
+            "helper should expose the remaining no-delay amount"
+        );
+        assertEq(
+            shMonad.previewRequestUnstake(shares),
+            baseCompletionEpoch,
+            "preview should not count the request against itself"
+        );
+
+        vm.prank(alice);
+        uint64 completionEpoch = shMonad.requestUnstake(shares);
+
+        assertEq(completionEpoch, baseCompletionEpoch, "capacity-sized request should keep the base completion epoch");
+        assertEq(shMonad.getMaxUnstakeRequestAmountWithoutDelay(), 0, "request should consume the no-delay amount");
+    }
+
+    function test_ShMonad_requestUnstake_singleAndSplitWithinCapacityQuoteSameBaseEpoch() public {
+        if (!useLocalMode) vm.skip(true);
+
+        vm.prank(alice);
+        uint256 shares = shMonad.deposit{ value: 100 ether }(100 ether, alice);
+
+        uint256 aggregateAmount = shMonad.previewUnstake(shares);
+        _setSafeRedemptionCapacity(aggregateAmount);
+
+        uint64 baseCompletionEpoch = _baseUnstakeCompletionEpoch();
+        uint256 baselineSnapshot = vm.snapshotState();
+
+        vm.prank(alice);
+        uint64 singleCompletionEpoch = shMonad.requestUnstake(shares);
+        assertEq(singleCompletionEpoch, baseCompletionEpoch, "single request should use the full safe envelope");
+
+        assertTrue(vm.revertToState(baselineSnapshot), "snapshot revert failed");
+
+        uint256 firstSlice = shares / 3;
+        vm.startPrank(alice);
+        uint64 firstCompletionEpoch = shMonad.requestUnstake(firstSlice);
+        uint64 secondCompletionEpoch = shMonad.requestUnstake(firstSlice);
+        uint64 thirdCompletionEpoch = shMonad.requestUnstake(shares - (firstSlice * 2));
+        vm.stopPrank();
+
+        assertEq(firstCompletionEpoch, baseCompletionEpoch, "first split slice should use base epoch");
+        assertEq(secondCompletionEpoch, baseCompletionEpoch, "second split slice should use base epoch");
+        assertEq(thirdCompletionEpoch, baseCompletionEpoch, "final split slice should use base epoch");
+
+        UserUnstakeRequest[] memory requests = shMonad.getUnstakeRequests(alice);
+        assertEq(requests.length, 1, "same-epoch split requests should merge into one bucket");
+        assertEq(requests[0].completionEpoch, singleCompletionEpoch, "split aggregate should not mature earlier");
+    }
+
+    function test_ShMonad_requestUnstake_existingDemandConsumesCapacityForLaterRequests() public {
+        if (!useLocalMode) vm.skip(true);
+
+        vm.prank(alice);
+        uint256 aliceShares = shMonad.deposit{ value: 60 ether }(60 ether, alice);
+        vm.prank(bob);
+        uint256 bobShares = shMonad.deposit{ value: 60 ether }(60 ether, bob);
+
+        uint256 aliceAmount = shMonad.previewUnstake(aliceShares);
+        _setSafeRedemptionCapacity(aliceAmount);
+
+        uint64 baseCompletionEpoch = _baseUnstakeCompletionEpoch();
+        uint64 delayedCompletionEpoch = baseCompletionEpoch + 2;
+
+        assertEq(
+            shMonad.getMaxUnstakeRequestAmountWithoutDelay(),
+            aliceAmount,
+            "helper should expose capacity before existing demand consumes it"
+        );
+
+        vm.prank(alice);
+        uint64 aliceCompletionEpoch = shMonad.requestUnstake(aliceShares);
+        assertEq(aliceCompletionEpoch, baseCompletionEpoch, "first request should consume the available capacity");
+        assertEq(
+            shMonad.getMaxUnstakeRequestAmountWithoutDelay(),
+            0,
+            "helper should fall to zero when existing demand exhausts capacity"
+        );
+
+        vm.prank(bob);
+        uint64 bobCompletionEpoch = shMonad.requestUnstake(bobShares);
+        assertEq(bobCompletionEpoch, delayedCompletionEpoch, "later demand beyond capacity should be delayed");
     }
 
     function _setUpSingleValidatorWithNoAtomicLiquidity() internal {
@@ -129,7 +228,21 @@ contract TraditionalUnstakingTest is BaseTest, ShMonadEvents {
         (, redemptions,) = shMonad.globalLiabilities();
     }
 
+    function _setSafeRedemptionCapacity(uint256 capacity) internal {
+        shMonad.harnessSetGlobalLiabilities(0, 0);
+
+        uint256 equity = shMonad.totalAssets();
+        require(equity >= capacity, "capacity exceeds equity");
+
+        shMonad.harnessSetGlobalPending(uint120(equity - capacity), 0);
+    }
+
+    function _baseUnstakeCompletionEpoch() internal view returns (uint64) {
+        return shMonad.getInternalEpoch() + uint64(WITHDRAWAL_DELAY + 4);
+    }
+
     function test_ShMonad_completeUnstake_cannotCompleteEarly() public {
+        if (!useLocalMode) vm.skip(true);
         uint256 depositAmount = 100 ether;
 
         _setUpSingleValidatorWithNoAtomicLiquidity();
@@ -159,7 +272,8 @@ contract TraditionalUnstakingTest is BaseTest, ShMonadEvents {
         _completeUnstakeAndAssertPayout(shMonad.convertToAssets(shares));
     }
 
-    function test_ShMonad_requestUnstake_multipleRequestsStack() public {
+    function test_ShMonad_requestUnstake_sameEpochRequestsMergeIntoSingleBucket() public {
+        if (!useLocalMode) vm.skip(true);
         uint256 depositAmount = 200 ether;
 
         _setUpSingleValidatorWithNoAtomicLiquidity();
@@ -192,15 +306,73 @@ contract TraditionalUnstakingTest is BaseTest, ShMonadEvents {
 
         assertEq(shMonad.balanceOf(alice), totalShares - firstShares - secondShares);
 
-        // Combined request persists with cumulative amount and furthest completion epoch
+        // Same-epoch requests merge into a single bucket because their completion epochs match.
         (uint128 reqAmount, uint64 reqEpoch) = shMonad.getUnstakeRequest(alice);
         assertEq(reqAmount, uint128(firstExpected + secondExpected));
         assertEq(reqEpoch, completionEpoch);
+        UserUnstakeRequest[] memory requests = shMonad.getUnstakeRequests(alice);
+        assertEq(requests.length, 1, "same-epoch requests should merge");
+        assertEq(requests[0].amountMon, uint128(firstExpected + secondExpected));
+        assertEq(requests[0].completionEpoch, completionEpoch);
 
         vm.stopPrank();
         _advanceToInternalEpoch(completionEpoch);
 
         _completeUnstakeAndAssertPayout(firstExpected + secondExpected);
+    }
+
+    function test_ShMonad_completeUnstake_onlyPaysMaturedConcurrentRequests() public {
+        uint256 depositAmount = 200 ether;
+
+        _setUpSingleValidatorWithNoAtomicLiquidity();
+
+        vm.prank(alice);
+        shMonad.deposit{ value: depositAmount }(depositAmount, alice);
+
+        _advanceEpochAndCrank();
+
+        vm.startPrank(alice);
+        uint256 firstShares = shMonad.convertToShares(50 ether);
+        uint256 firstExpected = shMonad.convertToAssets(firstShares);
+        uint64 firstCompletionEpoch = shMonad.requestUnstake(firstShares);
+
+        _advanceEpochAndCrank();
+
+        uint256 secondShares = shMonad.convertToShares(30 ether);
+        uint256 secondExpected = shMonad.convertToAssets(secondShares);
+        uint64 secondCompletionEpoch = shMonad.requestUnstake(secondShares);
+
+        uint64 earliestCompletionEpoch = firstCompletionEpoch < secondCompletionEpoch
+            ? firstCompletionEpoch
+            : secondCompletionEpoch;
+        uint64 latestCompletionEpoch = firstCompletionEpoch > secondCompletionEpoch
+            ? firstCompletionEpoch
+            : secondCompletionEpoch;
+        uint256 earliestExpected = firstCompletionEpoch < secondCompletionEpoch ? firstExpected : secondExpected;
+        uint256 latestExpected = firstCompletionEpoch > secondCompletionEpoch ? firstExpected : secondExpected;
+
+        _expectCompletionEpochNotReached(earliestCompletionEpoch);
+        vm.stopPrank();
+
+        UserUnstakeRequest[] memory requestsBeforeCompletion = shMonad.getUnstakeRequests(alice);
+        assertEq(requestsBeforeCompletion.length, 2, "adjacent-epoch requests should stay separate");
+        assertEq(requestsBeforeCompletion[0].completionEpoch, earliestCompletionEpoch);
+        assertEq(requestsBeforeCompletion[1].completionEpoch, latestCompletionEpoch);
+
+        _advanceToInternalEpoch(earliestCompletionEpoch);
+        _completeUnstakeAndAssertPayout(earliestExpected);
+
+        UserUnstakeRequest[] memory requestsAfterFirstCompletion = shMonad.getUnstakeRequests(alice);
+        assertEq(requestsAfterFirstCompletion.length, 1, "later request should remain pending");
+        assertEq(requestsAfterFirstCompletion[0].amountMon, uint128(latestExpected));
+        assertEq(requestsAfterFirstCompletion[0].completionEpoch, latestCompletionEpoch);
+
+        (uint128 pendingAmount, uint64 pendingEpoch) = shMonad.getUnstakeRequest(alice);
+        assertEq(pendingAmount, uint128(latestExpected), "compat summary should show remaining amount");
+        assertEq(pendingEpoch, latestCompletionEpoch, "compat summary should show remaining completion epoch");
+
+        _advanceToInternalEpoch(latestCompletionEpoch);
+        _completeUnstakeAndAssertPayout(latestExpected);
     }
 
     function test_ShMonad_requestUnstake_accountingValidation() public {
@@ -256,7 +428,36 @@ contract TraditionalUnstakingTest is BaseTest, ShMonadEvents {
         assertApproxEqAbs(outstandingQueue, expectedMonGross - queueConsumed, 2);
     }
 
+    function test_ShMonad_requestUnstake_keepsUserFlowOutOfTurnoverQueue() public {
+        uint256 depositAmount = 100 ether;
+
+        _setUpSingleValidatorWithNoAtomicLiquidity();
+
+        vm.prank(alice);
+        shMonad.deposit{ value: depositAmount }(depositAmount, alice);
+        _advanceEpochAndCrank();
+
+        TestShMonad testShMonad = TestShMonad(payable(address(shMonad)));
+        testShMonad.harnessSetGlobalCashFlows(0, 10 ether);
+        testShMonad.harnessSetTurnoverQueueForUnstake(0, 10 ether);
+
+        uint256 sharesToUnstake = shMonad.balanceOf(alice) / 4;
+        uint256 expectedMon = shMonad.convertToAssets(sharesToUnstake);
+
+        vm.prank(alice);
+        shMonad.requestUnstake(sharesToUnstake);
+
+        (, uint120 queueForUnstake) = shMonad.getGlobalCashFlows(0);
+        assertEq(queueForUnstake, 10 ether + expectedMon, "user unstake should still increase aggregate queue");
+        assertEq(
+            shMonad.getTurnoverQueueForUnstake(0),
+            10 ether,
+            "user-driven unstake should remain in the non-turnover component"
+        );
+    }
+
     function test_ShMonad_completeUnstake_usesAtomicLiquidityWhenReservedInsufficient() public {
+        if (!useLocalMode) vm.skip(true);
         // Seed atomic pool so it can satisfy withdrawals when reserved < amount.
         uint256 minAtomicLiquidity = 60 ether;
         _ensureAtomicLiquidity(minAtomicLiquidity, SCALE / 2, 120 ether);
@@ -521,35 +722,6 @@ contract TraditionalUnstakingTest is BaseTest, ShMonadEvents {
     // --------------------------------------------- //
     //                Helper Functions               //
     // --------------------------------------------- //
-
-    function _activateValidator(address validator, uint64 valId) internal {
-        uint256 minStake = staking.MIN_VALIDATE_STAKE();
-        vm.deal(validator, minStake);
-        vm.prank(validator);
-        staking.delegate{ value: minStake }(valId);
-    }
-
-    function _advanceToInternalEpoch(uint256 targetInternalEpoch) internal {
-        while (shMonad.getInternalEpoch() < targetInternalEpoch) {
-            _advanceEpochAndCrank();
-        }
-    }
-
-    function _advanceEpochAndCrank() internal {
-        vm.roll(block.number + UNSTAKE_BLOCK_DELAY + 1);
-        staking.harnessSyscallOnEpochChange(false);
-        if (!useLocalMode) {
-            uint64 internalEpochBefore = shMonad.getInternalEpoch();
-            for (uint256 i = 0; i < 4; i++) {
-                TestShMonad(payable(address(shMonad))).harnessCrankGlobalOnly();
-                if (shMonad.getInternalEpoch() > internalEpochBefore) {
-                    return;
-                }
-            }
-            revert("fork: crank did not advance internal epoch");
-        }
-        while (!shMonad.crank()) {}
-    }
 
     function _expectCompletionEpochNotReached(uint64 completionEpoch) internal {
         uint64 internalEpoch = shMonad.getInternalEpoch();

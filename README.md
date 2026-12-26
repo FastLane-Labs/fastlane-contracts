@@ -16,6 +16,29 @@ Stake MON, get shMON—the liquid staking token that keeps earning + MEV rewards
 
 [Source Code](./src/shmonad) | [Documentation](https://docs.shmonad.xyz/products/shmonad/overview/)
 
+#### shMonad v1.2 on Monad mainnet
+
+The [shMON proxy](https://monadscan.com/address/0x1b68626dca36c7fe922fd2d55e4f631d962de19c) upgraded to [v1.2](https://monadscan.com/address/0x8Ee4FF5FF50198dcbB7B882A0781F42724Dd095f) at block 108665496. The [implementation deployment](https://monadscan.com/tx/0xffeb727457e067cfc5b5d02a7af709dedebead868f2a44690bcd58d4fcc72267) used 0x06aB4F89B4abAeE213a8Cf64188DEa47e4AB11EB as its constructor argument.
+
+From a recursive clone, run `forge test --match-contract MainnetBytecodeTest` to check the deployment input and runtime bytecode, including Solidity metadata. The test uses the pinned compiler settings and dependencies and runs locally.
+
+#### Running the shMonad tests
+
+Run the Solidity suite and the Python tests for the upgrade scripts from the repository root.
+
+```sh
+forge test
+python3 -B -m unittest discover -s test/shmonad -p '*_test.py'
+```
+
+For the [mainnet fork tests](./test/fork), set `MONAD_MAINNET_RPC_URL` to an archive RPC endpoint. The staking tests use the Python snapshot helper through Foundry FFI. Block 107,500,000 predates the ProxyAdmin ownership transfer, so the timelock rehearsal can simulate that transfer and the upgrade on a local fork.
+
+```sh
+FOUNDRY_PROFILE=fork FORK_MAINNET_SEED_STAKING_PRECOMPILE=1 FORK_MAINNET_VALIDATOR_IDS=3,6 \
+  FORK_MAINNET_PIN_BLOCK=107500000 MONAD_MAINNET_FORK_BLOCK=107500000 \
+  forge test --ffi --match-path 'test/fork/*.t.sol'
+```
+
 ## Experimental Protocols (Testnet Only)
 
 The following protocols are experimental and currently deployed only on testnet. They are yet to be launched on mainnet. For reference implementations, see the [`testnet-shmonad-v0`](https://github.com/FastLane-Labs/fastlane-contracts/tree/testnet-shmonad-v0) branch.

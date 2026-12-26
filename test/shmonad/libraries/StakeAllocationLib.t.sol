@@ -5,19 +5,18 @@ import "forge-std/Test.sol";
 import { FixedPointMathLib as Math } from "@solady/utils/FixedPointMathLib.sol";
 
 import { StakeAllocationLib } from "../../../src/shmonad/libraries/StakeAllocationLib.sol";
-import { CashFlows, PendingBoost, Epoch, StakingEscrow, WorkingCapital, Revenue } from "../../../src/shmonad/Types.sol";
-import { DUST_THRESHOLD, MIN_VALIDATOR_DEPOSIT } from "../../../src/shmonad/Constants.sol";
+import {
+    AllocationRevenue,
+    CashFlows,
+    Epoch,
+    IsolatedValidatorState,
+    StakingEscrow,
+    StakeAllocationConfig,
+    WorkingCapital
+} from "../../../src/shmonad/Types.sol";
+import { BPS_SCALE, DEFAULT_STAKING_YIELD_DEADBAND_BPS, DUST_THRESHOLD, RAY } from "../../../src/shmonad/Constants.sol";
 
-/// Test coverage for StakeAllocationLib
-/// - This library is used by StakeTracker to compute per-validator stake deltas for the current epoch
-///   based on global and validator cash flows and smoothed revenues.
-/// - Tests exercise all branches: increase/decrease gating, rounding behavior, min-deposit clamp,
-///   and saturating subtraction in available-to-unstake calculations.
 contract StakeAllocationLibTest is Test {
-    // --------------------------------------------- //
-    //                     Helpers                   //
-    // --------------------------------------------- //
-
     function _makeEpoch(
         uint128 targetStake,
         bool hasDeposit,
@@ -40,26 +39,16 @@ contract StakeAllocationLibTest is Test {
         });
     }
 
-    function _makePendingBoost(
-        uint120 rewardsPayable,
-        uint120 earnedRevenue
+    function _makeAllocationRevenue(
+        uint120 stakingYield,
+        uint120 nonStakingRevenue
     )
         internal
         pure
-        returns (PendingBoost memory pendingBoost)
+        returns (AllocationRevenue memory revenue)
     {
-        pendingBoost = PendingBoost({ rewardsPayable: rewardsPayable, earnedRevenue: earnedRevenue, alwaysTrue: true });
-    }
-
-    function _makeRevenue(
-        uint120 allocatedRevenue,
-        uint120 earnedRevenue
-    )
-        internal
-        pure
-        returns (Revenue memory revenue)
-    {
-        revenue = Revenue({ allocatedRevenue: allocatedRevenue, earnedRevenue: earnedRevenue, alwaysTrue: true });
+        revenue =
+            AllocationRevenue({ stakingYield: stakingYield, nonStakingRevenue: nonStakingRevenue, alwaysTrue: true });
     }
 
     function _makeStakingEscrow(
@@ -78,6 +67,90 @@ contract StakeAllocationLibTest is Test {
         cashFlows = CashFlows({ queueToStake: toStake, queueForUnstake: forUnstake, alwaysTrue: true });
     }
 
+    function _makeAllocationConfig(bool includeIsolatedRewards)
+        internal
+        pure
+        returns (StakeAllocationConfig memory config)
+    {
+        config.nonStakingRevenueMultiplierRay = uint128(RAY);
+        config.includeIsolatedRewardsInStakeAllocation = includeIsolatedRewards;
+    }
+
+    function _makeAllocationScoring(
+        uint256 totalPooledTargetStake,
+        uint256 totalOverallocatedStake,
+        uint256 totalAdjustedWeightedRevenue,
+        uint256 multiplierRay
+    )
+        internal
+        pure
+        returns (StakeAllocationLib.AllocationScoring memory scoring)
+    {
+        scoring = StakeAllocationLib.AllocationScoring({
+            totalPooledTargetStake: totalPooledTargetStake,
+            totalOverallocatedStake: totalOverallocatedStake,
+            totalAllocationSignalStake: totalPooledTargetStake,
+            totalAdjustedWeightedRevenue: totalAdjustedWeightedRevenue,
+            validatorSignalStake: totalPooledTargetStake,
+            nonStakingRevenueMultiplierRay: multiplierRay,
+            stakingYieldDeadbandBps: DEFAULT_STAKING_YIELD_DEADBAND_BPS,
+            useAdjustedScoring: false
+        });
+    }
+
+    function _makeRawAllocationScoring(
+        uint256 totalPooledTargetStake,
+        uint256 totalOverallocatedStake,
+        AllocationRevenue memory globalRevenueLastLast,
+        AllocationRevenue memory globalRevenueLast,
+        uint256 multiplierRay
+    )
+        internal
+        pure
+        returns (StakeAllocationLib.AllocationScoring memory scoring)
+    {
+        scoring = _makeAllocationScoring(
+            totalPooledTargetStake,
+            totalOverallocatedStake,
+            StakeAllocationLib.getSmoothedWeightedRevenue(globalRevenueLastLast, globalRevenueLast, multiplierRay),
+            multiplierRay
+        );
+    }
+
+    function _makeAdjustedAllocationScoring(
+        uint256 totalAllocationSignalStake,
+        uint256 validatorSignalStake,
+        uint256 multiplierRay
+    )
+        internal
+        pure
+        returns (StakeAllocationLib.AllocationScoring memory scoring)
+    {
+        scoring = _makeAdjustedAllocationScoring(
+            totalAllocationSignalStake,
+            validatorSignalStake,
+            multiplierRay,
+            DEFAULT_STAKING_YIELD_DEADBAND_BPS
+        );
+    }
+
+    function _makeAdjustedAllocationScoring(
+        uint256 totalAllocationSignalStake,
+        uint256 validatorSignalStake,
+        uint256 multiplierRay,
+        uint256 deadbandBps
+    )
+        internal
+        pure
+        returns (StakeAllocationLib.AllocationScoring memory scoring)
+    {
+        scoring = _makeAllocationScoring(0, 0, 0, multiplierRay);
+        scoring.totalAllocationSignalStake = totalAllocationSignalStake;
+        scoring.validatorSignalStake = validatorSignalStake;
+        scoring.stakingYieldDeadbandBps = deadbandBps;
+        scoring.useAdjustedScoring = true;
+    }
+
     function _makeWorkingCapital(
         uint128 staked,
         uint128 reserved
@@ -89,458 +162,455 @@ contract StakeAllocationLibTest is Test {
         workingCapital = WorkingCapital({ stakedAmount: staked, reservedAmount: reserved });
     }
 
-    // --------------------------------------------- //
-    //      calculateValidatorEpochStakeDelta()      //
-    // --------------------------------------------- //
-
-    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_IncreaseOnly_RoundsDown() public {
-        // Setup: smoothed validator revenue and queueToStake above dust -> increase only
-        // Use values > DUST_THRESHOLD (1e9 wei) to pass gating.
-        CashFlows memory globalCashFlows = _makeCashFlows(uint120(DUST_THRESHOLD + 1_000_000), 0);
-        Revenue memory globalRevenue_lastLast = _makeRevenue(0, 6_000_000_000); // 6e9
-        Revenue memory globalRevenue_last = _makeRevenue(0, 10_000_000_000); // 10e9
-        PendingBoost memory validatorRewards_lastLast = _makePendingBoost(0, 1_000_000_000); // 1e9
-        PendingBoost memory validatorRewards_last = _makePendingBoost(0, 3_000_000_000); // 3e9
-        Epoch memory validatorEpoch_last = _makeEpoch(1_000_000, false, false);
-        uint256 validatorAvailable = 0; // irrelevant (no decrease path)
-        uint256 globalAvailable = 0; // irrelevant (no decrease path)
-
-        // Smoothed values: validator = avg(1e9,3e9)=2e9; global=avg(6e9,10e9)=8e9
-        // Expected increase = floor(queueToStake * 2e9 / 8e9) = floor(queueToStake / 4)
-        uint256 expectedIncrease = (uint256(globalCashFlows.queueToStake) * 2_000_000_000) / 8_000_000_000;
-
-        (uint128 target, uint128 net, bool isWithdrawal,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-            globalCashFlows,
-            globalRevenue_lastLast,
-            globalRevenue_last,
-            validatorRewards_lastLast,
-            validatorRewards_last,
-            validatorEpoch_last,
-            validatorAvailable,
-            globalAvailable
+    function test_StakeAllocationLib_getSmoothedWeightedRevenue_IdentityAtOneX() public pure {
+        uint256 weightedRevenue = StakeAllocationLib.getSmoothedWeightedRevenue(
+            _makeAllocationRevenue(2_000_000_000, 3_000_000_000),
+            _makeAllocationRevenue(4_000_000_000, 5_000_000_000),
+            RAY
         );
 
-        assertFalse(isWithdrawal, "should be stake direction");
-        assertEq(net, uint128(expectedIncrease), "net should equal rounded-down increase");
-        assertEq(target, validatorEpoch_last.targetStakeAmount + net, "target stake should increase by net");
+        assertEq(weightedRevenue, 7_000_000_000, "m=1x should reduce to staking plus non-staking revenue");
     }
 
-    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_DecreaseOnly_RoundsUp() public {
-        // Setup: queueForUnstake > dust and both avail > 0 -> decrease only
-        // Use validatorAvailable >= MIN_VALIDATOR_DEPOSIT to avoid clamp and validate pure rounding.
-        CashFlows memory globalCashFlows = _makeCashFlows(0, uint120(DUST_THRESHOLD + 1));
-        PendingBoost memory pendingBoostZero = _makePendingBoost(0, 0);
-        Revenue memory revenueZero = _makeRevenue(0, 0);
-        Epoch memory validatorEpoch_last = _makeEpoch(uint128(200 ether), false, false);
-
-        uint256 validatorAvailable = uint256(MIN_VALIDATOR_DEPOSIT) + 10 ether; // >= min deposit
-        uint256 globalAvailable = 100 ether; // global eligible amount
-        // Expected decrease = ceil(queueForUnstake * validatorAvailable / globalAvailable)
-        uint256 expectedDecrease =
-            Math.mulDivUp(uint256(globalCashFlows.queueForUnstake), validatorAvailable, globalAvailable);
-
-        (uint128 target, uint128 net, bool isWithdrawal,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-            globalCashFlows,
-            revenueZero,
-            revenueZero,
-            pendingBoostZero,
-            pendingBoostZero,
-            validatorEpoch_last,
-            validatorAvailable,
-            globalAvailable
+    function test_StakeAllocationLib_getSmoothedWeightedRevenue_TwoXNonStakingRevenue() public pure {
+        uint256 weightedRevenue = StakeAllocationLib.getSmoothedWeightedRevenue(
+            _makeAllocationRevenue(2_000_000_000, 3_000_000_000),
+            _makeAllocationRevenue(4_000_000_000, 5_000_000_000),
+            2 * RAY
         );
 
-        assertTrue(isWithdrawal, "should be withdrawal direction");
-        assertEq(net, uint128(expectedDecrease), "net should equal rounded-up decrease");
-        assertEq(target, validatorEpoch_last.targetStakeAmount - net, "target stake should decrease by net");
+        assertEq(weightedRevenue, 11_000_000_000, "m=2x should double the non-staking component");
     }
 
-    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_DecreaseOnly_AllowsPartialWhenTargetAboveMin()
+    function test_StakeAllocationLib_allocationSignalStake_PooledOnlyWhenIsolatedExcluded() public pure {
+        IsolatedValidatorState memory isolatedState;
+        isolatedState.snapshotIsolatedStake = 40 ether;
+        isolatedState.activeStake = 80 ether;
+        isolatedState.pendingStake = 20 ether;
+
+        uint256 signalStake =
+            StakeAllocationLib.allocationSignalStake(100 ether, isolatedState, _makeAllocationConfig(false));
+
+        assertEq(signalStake, 100 ether, "isolated stake should be excluded while the signal toggle is off");
+    }
+
+    function test_StakeAllocationLib_allocationSignalStake_UsesIsolatedSnapshotWhenIncluded() public pure {
+        IsolatedValidatorState memory isolatedState;
+        isolatedState.snapshotPooledStake = 100 ether;
+        isolatedState.snapshotIsolatedStake = 40 ether;
+        isolatedState.activeStake = 200 ether;
+        isolatedState.pendingStake = 50 ether;
+
+        uint256 signalStake =
+            StakeAllocationLib.allocationSignalStake(100 ether, isolatedState, _makeAllocationConfig(true));
+
+        assertEq(signalStake, 140 ether, "isolated signal should use the stored snapshot, not live stake");
+    }
+
+    function test_StakeAllocationLib_allocationSignalStake_TreatsZeroSnapshotAsAuthoritative() public pure {
+        IsolatedValidatorState memory isolatedState;
+        isolatedState.activeStake = 30 ether;
+        isolatedState.pendingStake = 7 ether;
+
+        uint256 signalStake =
+            StakeAllocationLib.allocationSignalStake(100 ether, isolatedState, _makeAllocationConfig(true));
+
+        assertEq(signalStake, 100 ether, "zero isolated snapshot should ignore mutable live stake");
+    }
+
+    function test_StakeAllocationLib_getSmoothedAllocationWeightedRevenue_AppliesStakingYieldDeadband()
         public
+        pure
     {
-        CashFlows memory globalCashFlows = _makeCashFlows(0, uint120(DUST_THRESHOLD + 1));
-        PendingBoost memory pendingBoostZero = _makePendingBoost(0, 0);
-        Revenue memory revenueZero = _makeRevenue(0, 0);
-        Epoch memory validatorEpoch_last = _makeEpoch(uint128(200 ether), false, false);
-
-        uint256 validatorAvailable = 0.5 ether; // below min deposit but target is large
-        uint256 globalAvailable = 100 ether;
-        uint256 expectedDecrease = Math.mulDivUp(
-            uint256(globalCashFlows.queueForUnstake), validatorAvailable, globalAvailable
+        uint256 weightedRevenue = StakeAllocationLib.getSmoothedAllocationWeightedRevenue(
+            _makeAllocationRevenue(100 ether, 0),
+            _makeAllocationRevenue(100 ether, 0),
+            _makeAllocationRevenue(30 ether, 3 ether),
+            _makeAllocationRevenue(30 ether, 3 ether),
+            _makeAdjustedAllocationScoring(100 ether, 20 ether, 2 * RAY)
         );
 
-        (uint128 target, uint128 net, bool isWithdrawal,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-            globalCashFlows,
-            revenueZero,
-            revenueZero,
-            pendingBoostZero,
-            pendingBoostZero,
-            validatorEpoch_last,
-            validatorAvailable,
-            globalAvailable
-        );
+        uint256 expectedYield = 20 ether;
+        uint256 floor = expectedYield * DEFAULT_STAKING_YIELD_DEADBAND_BPS / BPS_SCALE;
+        uint256 expectedAdjustedYield = 30 ether - floor;
 
-        assertTrue(isWithdrawal, "direction should be withdrawal");
-        assertEq(net, uint128(expectedDecrease), "partial withdrawal when target remains above MIN");
-        assertEq(target, validatorEpoch_last.targetStakeAmount - net, "target reduced by partial amount");
+        assertEq(
+            weightedRevenue,
+            expectedAdjustedYield + 6 ether,
+            "staking yield should be floored before non-staking revenue is multiplied"
+        );
     }
 
-    // Tie case: non-zero increase equals non-zero decrease -> zero net; tie resolves to withdrawal.
-    // We keep last and lastLast earnings equal to emphasize smoothing does not skew the split.
-    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_TieNonZero_YieldsWithdrawalAndNoChange()
+    function test_StakeAllocationLib_getSmoothedAllocationWeightedRevenue_UsesConfiguredDeadband() public pure {
+        uint256 weightedRevenue = StakeAllocationLib.getSmoothedAllocationWeightedRevenue(
+            _makeAllocationRevenue(100 ether, 0),
+            _makeAllocationRevenue(100 ether, 0),
+            _makeAllocationRevenue(30 ether, 3 ether),
+            _makeAllocationRevenue(30 ether, 3 ether),
+            _makeAdjustedAllocationScoring(100 ether, 20 ether, 2 * RAY, 5000)
+        );
+
+        assertEq(weightedRevenue, 26 ether, "custom deadband should set the staking-yield floor");
+    }
+
+    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_UsesCachedWeightedDenominator()
         public
+        pure
     {
-        // Queues chosen so inc = 2e9 and dec = 2e9
-        CashFlows memory globalCashFlows = _makeCashFlows(uint120(8_000_000_000), uint120(4_000_000_000));
-        // Equal last/lastLast earnings to keep smoothing neutral: validator/global = 2e9 / 8e9 = 1/4
-        Revenue memory globalRevenue_lastLast = _makeRevenue(0, 8_000_000_000);
-        Revenue memory globalRevenue_last = _makeRevenue(0, 8_000_000_000);
-        PendingBoost memory validatorRewards_lastLast = _makePendingBoost(0, 2_000_000_000);
-        PendingBoost memory validatorRewards_last = _makePendingBoost(0, 2_000_000_000);
-        Epoch memory validatorEpoch_last = _makeEpoch(uint128(1_000 ether), false, false);
+        AllocationRevenue memory globalRevenue = _makeAllocationRevenue(100 ether, 0);
+        AllocationRevenue memory validatorRevenue = _makeAllocationRevenue(10 ether, 0);
 
-        // Decrease share ratio: 100 / 200 = 1/2, so dec = ceil(4e9 * 1/2) = 2e9
-        uint256 validatorAvailable = 100 ether;
-        uint256 globalAvailable = 200 ether;
-
-        (uint128 target, uint128 net, bool isWithdrawal,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-            globalCashFlows,
-            globalRevenue_lastLast,
-            globalRevenue_last,
-            validatorRewards_lastLast,
-            validatorRewards_last,
-            validatorEpoch_last,
-            validatorAvailable,
-            globalAvailable
+        (,,, uint256 stakeAllocationIncrease,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
+            _makeCashFlows(100 ether, 0),
+            0,
+            globalRevenue,
+            globalRevenue,
+            validatorRevenue,
+            validatorRevenue,
+            _makeEpoch(10 ether, false, false),
+            0,
+            0,
+            _makeAllocationScoring(100 ether, 0, 20 ether, RAY)
         );
 
-        assertEq(net, 0, "net must be zero when inc == dec");
-        assertTrue(isWithdrawal, "tie resolves to withdrawal branch by design");
-        assertEq(target, validatorEpoch_last.targetStakeAmount, "target remains unchanged on zero net");
+        assertEq(
+            stakeAllocationIncrease,
+            50 ether,
+            "stake inflow should divide by the cached active-set denominator, not aggregate global revenue"
+        );
     }
 
-    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_BothPaths_NetIncrease() public {
-        // Setup both increase and decrease -> increase outweighs decrease
-        // Use values > DUST_THRESHOLD for queues and validator revenue to activate both paths.
-        CashFlows memory globalCashFlows = _makeCashFlows(uint120(1_600_000_000), uint120(1_000_000_001));
-        Revenue memory globalRevenue_lastLast = _makeRevenue(0, 8_000_000_000);
-        Revenue memory globalRevenue_last = _makeRevenue(0, 8_000_000_000);
-        PendingBoost memory validatorRewards_lastLast = _makePendingBoost(0, 1_000_000_000);
-        PendingBoost memory validatorRewards_last = _makePendingBoost(0, 3_000_000_000);
-        Epoch memory validatorEpoch_last = _makeEpoch(uint128(200 ether), false, false);
+    function test_StakeAllocationLib_calculateOverallocatedStake_ZeroStakeOrPoolReturnsZero() public pure {
+        AllocationRevenue memory revenue = _makeAllocationRevenue(1 ether, 1 ether);
 
-        // Increase = floor(1.6e9 * 2e9 / 8e9) = 400_000_000
-        uint256 inc = (uint256(globalCashFlows.queueToStake) * 2_000_000_000) / 8_000_000_000;
-        // Decrease = ceil(1.000000001e9 * 11 ether / 100 ether) = 110_000_001
-        uint256 validatorAvailable = uint256(MIN_VALIDATOR_DEPOSIT) + 10 ether;
-        uint256 globalAvailable = 100 ether;
-        uint256 dec = Math.mulDivUp(uint256(globalCashFlows.queueForUnstake), validatorAvailable, globalAvailable);
+        uint256 zeroTargetOverallocatedStake = StakeAllocationLib.calculateOverallocatedStake(
+            _makeEpoch(0, false, false),
+            revenue,
+            revenue,
+            revenue,
+            revenue,
+            _makeRawAllocationScoring(100 ether, 0, revenue, revenue, RAY)
+        );
+        assertEq(zeroTargetOverallocatedStake, 0, "zero validator target should have no overallocation");
 
-        (uint128 target, uint128 net, bool isWithdrawal,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-            globalCashFlows,
-            globalRevenue_lastLast,
-            globalRevenue_last,
-            validatorRewards_lastLast,
-            validatorRewards_last,
-            validatorEpoch_last,
-            validatorAvailable,
-            globalAvailable
+        uint256 zeroPoolOverallocatedStake = StakeAllocationLib.calculateOverallocatedStake(
+            _makeEpoch(100 ether, false, false),
+            revenue,
+            revenue,
+            revenue,
+            revenue,
+            _makeRawAllocationScoring(0, 0, revenue, revenue, RAY)
+        );
+        assertEq(zeroPoolOverallocatedStake, 0, "zero pooled target should have no overallocation");
+    }
+
+    function test_StakeAllocationLib_calculateOverallocatedStake_ZeroGlobalWeightedRevenueReturnsZero() public pure {
+        uint256 overallocatedStake = StakeAllocationLib.calculateOverallocatedStake(
+            _makeEpoch(100 ether, false, false),
+            _makeAllocationRevenue(0, 0),
+            _makeAllocationRevenue(0, 0),
+            _makeAllocationRevenue(1 ether, 1 ether),
+            _makeAllocationRevenue(1 ether, 1 ether),
+            _makeAllocationScoring(200 ether, 0, 0, RAY)
         );
 
-        assertFalse(isWithdrawal, "net direction should be increase");
-        assertEq(net, uint128(inc - dec), "net equals increase - decrease");
-        assertEq(target, validatorEpoch_last.targetStakeAmount + net, "target stake should add net");
+        assertEq(overallocatedStake, 0, "zero global weighted revenue should disable overallocation");
     }
 
-    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_BothPaths_NetDecrease() public {
-        // Setup both increase and decrease -> decrease outweighs increase
-        // Use values > DUST_THRESHOLD for queues and validator revenue.
-        CashFlows memory globalCashFlows = _makeCashFlows(uint120(1_200_000_000), uint120(1_900_000_000));
-        Revenue memory globalRevenue_lastLast = _makeRevenue(0, 8_000_000_000);
-        Revenue memory globalRevenue_last = _makeRevenue(0, 8_000_000_000);
-        PendingBoost memory validatorRewards_lastLast = _makePendingBoost(0, 2_000_000_000);
-        PendingBoost memory validatorRewards_last = _makePendingBoost(0, 2_000_000_000);
-        // In real scenarios, validator target stake is large (>= MIN_VALIDATOR_DEPOSIT).
-        // Use a realistic target to avoid underflow when subtracting the computed net decrease.
-        Epoch memory validatorEpoch_last = _makeEpoch(uint128(100 ether), false, false);
-
-        // Increase = floor(1.2e9 * 2e9 / 8e9) = 300_000_000
-        uint256 inc = (uint256(globalCashFlows.queueToStake) * 2_000_000_000) / 8_000_000_000; // floor
-        // Decrease = ceil(1.9e9 * 50 ether / 100 ether) = 950_000_000
-        uint256 validatorAvailable = 50 ether; // ensure >= MIN_VALIDATOR_DEPOSIT to avoid underflow
-        uint256 globalAvailable = 100 ether;
-        uint256 dec = Math.mulDivUp(uint256(globalCashFlows.queueForUnstake), validatorAvailable, globalAvailable); // ceil
-
-        (uint128 target, uint128 net, bool isWithdrawal,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-            globalCashFlows,
-            globalRevenue_lastLast,
-            globalRevenue_last,
-            validatorRewards_lastLast,
-            validatorRewards_last,
-            validatorEpoch_last,
-            validatorAvailable,
-            globalAvailable
-        );
-
-        assertTrue(isWithdrawal, "net direction should be decrease");
-        assertEq(net, uint128(dec - inc), "net equals decrease - increase");
-        assertEq(target, validatorEpoch_last.targetStakeAmount - net, "target stake should subtract net");
-    }
-
-    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_DustThresholdBlocksIncrease() public {
-        // If smoothed validator revenue <= dust OR queueToStake <= dust OR smoothed global == 0 -> no increase
-        Epoch memory validatorEpoch_last = _makeEpoch(1_234_567, false, false);
-        Revenue memory globalPendingBoostZero = _makeRevenue(0, 0);
-        PendingBoost memory validatorPendingBoostDust = _makePendingBoost(0, uint120(DUST_THRESHOLD)); // equals
-            // threshold -> not strictly greater
-
-        // Case A: queueToStake <= DUST_THRESHOLD blocks increase. With no decrease, both deltas are 0,
-        // and the library treats tie (inc == dec) as withdrawal=false? No: tie falls into else-branch ->
-        // isWithdrawal=true.
-        {
-            CashFlows memory gCF = _makeCashFlows(uint120(DUST_THRESHOLD), 0);
-            (uint128 target,, bool isWithdrawal,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-                gCF,
-                globalPendingBoostZero,
-                globalPendingBoostZero,
-                validatorPendingBoostDust,
-                validatorPendingBoostDust,
-                validatorEpoch_last,
-                0,
-                0
-            );
-            assertTrue(isWithdrawal, "tie (0,0) falls to withdrawal branch by design");
-            assertEq(target, validatorEpoch_last.targetStakeAmount, "no change when increase is blocked");
-        }
-
-        // Case B: smoothed validator revenue <= DUST_THRESHOLD blocks increase
-        {
-            CashFlows memory globalCashFlows = _makeCashFlows(uint120(DUST_THRESHOLD + 1), 0);
-            Revenue memory globalRevenue_lastLast = _makeRevenue(0, 100_000);
-            Revenue memory globalRevenue_last = _makeRevenue(0, 100_000);
-            PendingBoost memory validatorPendingBoostDust = _makePendingBoost(0, uint120(DUST_THRESHOLD)); // not
-                // strictly greater
-            (uint128 target,,,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-                globalCashFlows,
-                globalRevenue_lastLast,
-                globalRevenue_last,
-                validatorPendingBoostDust,
-                validatorPendingBoostDust,
-                validatorEpoch_last,
-                0,
-                0
-            );
-            assertEq(target, validatorEpoch_last.targetStakeAmount, "no increase when validator revenue at/below dust");
-        }
-
-        // Case C: smoothed global revenue == 0 blocks increase
-        {
-            CashFlows memory gCF = _makeCashFlows(uint120(DUST_THRESHOLD + 10), 0);
-            PendingBoost memory validatorPendingBoostNonDust = _makePendingBoost(0, 2000); // > dust
-            (uint128 target,,,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-                gCF,
-                globalPendingBoostZero,
-                globalPendingBoostZero,
-                validatorPendingBoostNonDust,
-                validatorPendingBoostNonDust,
-                validatorEpoch_last,
-                0,
-                0
-            );
-            assertEq(target, validatorEpoch_last.targetStakeAmount, "no increase when global revenue is zero");
-        }
-    }
-
-    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_MinDepositClampsWhenTargetFallsBelowMin()
+    function test_StakeAllocationLib_calculateOverallocatedStake_ZeroValidatorWeightedRevenueReturnsTarget()
         public
+        pure
     {
-        // Decrease path proposes leaving less than MIN_VALIDATOR_DEPOSIT -> clamp to full available (unstake all)
-        CashFlows memory globalCashFlows = _makeCashFlows(0, uint120(10 ether));
-        Revenue memory revenueZero = _makeRevenue(0, 0);
-        PendingBoost memory pendingBoostZero = _makePendingBoost(0, 0);
-        // Target is barely above MIN so a large decrease would leave it below the deposit requirement
-        Epoch memory validatorEpoch_last = _makeEpoch(uint128(MIN_VALIDATOR_DEPOSIT + 0.1 ether), false, false);
-
-        uint256 validatorAvailable = uint256(validatorEpoch_last.targetStakeAmount); // all stake is liquid
-        uint256 globalAvailable = 10 ether;
-        uint256 proposed = Math.mulDivUp(uint256(globalCashFlows.queueForUnstake), validatorAvailable, globalAvailable);
-        assertGt(proposed, validatorEpoch_last.targetStakeAmount - MIN_VALIDATOR_DEPOSIT, "precondition holds");
-
-        (uint128 target, uint128 net, bool isWithdrawal,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-            globalCashFlows,
-            revenueZero,
-            revenueZero,
-            pendingBoostZero,
-            pendingBoostZero,
-            validatorEpoch_last,
-            validatorAvailable,
-            globalAvailable
+        uint256 overallocatedStake = StakeAllocationLib.calculateOverallocatedStake(
+            _makeEpoch(100 ether, false, false),
+            _makeAllocationRevenue(1 ether, 1 ether),
+            _makeAllocationRevenue(1 ether, 1 ether),
+            _makeAllocationRevenue(0, 0),
+            _makeAllocationRevenue(0, 0),
+            _makeRawAllocationScoring(
+                200 ether,
+                0,
+                _makeAllocationRevenue(1 ether, 1 ether),
+                _makeAllocationRevenue(1 ether, 1 ether),
+                RAY
+            )
         );
 
-        assertTrue(isWithdrawal, "direction should be withdrawal");
-        assertEq(net, uint128(validatorAvailable), "clamps to full available when target would fall below MIN");
-        assertEq(target, 0, "target drops to zero when fully unstaked");
+        assertEq(overallocatedStake, 100 ether, "zero validator weighted revenue should mark full target overallocated");
     }
 
-    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_DecreaseGating_BlocksWhenNoAvail() public {
-        // Case A: globalAmountAvailableToUnstake == 0 blocks decrease
-        {
-            CashFlows memory globalCashFlows = _makeCashFlows(0, uint120(DUST_THRESHOLD + 5));
-            PendingBoost memory pendingBoostZero = _makePendingBoost(0, 0);
-            Revenue memory revenueZero = _makeRevenue(0, 0);
-            Epoch memory validatorEpoch_last = _makeEpoch(7_000_000, false, false);
-            (uint128 target,, bool isWithdrawal,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-                globalCashFlows,
-                revenueZero,
-                revenueZero,
-                pendingBoostZero,
-                pendingBoostZero,
-                validatorEpoch_last,
-                1,
-                0
-            );
-            // Both inc and dec are 0 -> else-branch (withdrawal) with no delta
-            assertTrue(isWithdrawal, "tie falls to withdrawal branch");
-            assertEq(target, validatorEpoch_last.targetStakeAmount, "no change when global avail is zero");
-        }
+    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_UsesWeightedRevenueForIncrease() public pure {
+        CashFlows memory globalCashFlows = _makeCashFlows(20 ether, 0);
+        AllocationRevenue memory globalRevenue = _makeAllocationRevenue(1_000_000_000, 1_000_000_000);
+        AllocationRevenue memory validatorRevenue = _makeAllocationRevenue(500_000_000, 500_000_000);
+        Epoch memory validatorEpochLast = _makeEpoch(100 ether, false, false);
 
-        // Case B: validatorAmountAvailableToUnstake == 0 blocks decrease
-        {
-            CashFlows memory globalCashFlows = _makeCashFlows(0, uint120(DUST_THRESHOLD + 5));
-            PendingBoost memory pendingBoostZero = _makePendingBoost(0, 0);
-            Revenue memory revenueZero = _makeRevenue(0, 0);
-            Epoch memory validatorEpoch_last = _makeEpoch(7_000_000, false, false);
-            (uint128 target,,,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
-                globalCashFlows,
-                revenueZero,
-                revenueZero,
-                pendingBoostZero,
-                pendingBoostZero,
-                validatorEpoch_last,
-                0,
-                12_345
-            );
-            assertEq(target, validatorEpoch_last.targetStakeAmount, "no change when validator avail is zero");
-        }
+        (
+            uint128 target,
+            uint128 net,
+            bool isWithdrawal,
+            uint256 stakeAllocationIncrease,
+            uint256 stakeAllocationDecrease,
+            uint256 turnoverAllocationDecrease
+        ) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
+            globalCashFlows,
+            0,
+            globalRevenue,
+            globalRevenue,
+            validatorRevenue,
+            validatorRevenue,
+            validatorEpochLast,
+            0,
+            0,
+            _makeRawAllocationScoring(200 ether, 0, globalRevenue, globalRevenue, 2 * RAY)
+        );
+
+        assertFalse(isWithdrawal, "higher weighted share should drive stake-in");
+        assertEq(stakeAllocationIncrease, 10 ether, "validator should receive half of the stake queue");
+        assertEq(stakeAllocationDecrease, 0, "no unstake queue means no decrease");
+        assertEq(turnoverAllocationDecrease, 0, "no turnover queue means no turnover decrease");
+        assertEq(net, 10 ether, "net increase should match weighted stake-in");
+        assertEq(target, 110 ether, "target stake should increase by the net amount");
     }
 
-    // --------------------------------------------- //
-    // getValidatorAmountAvailableToUnstakeSnapshot() //
-    // --------------------------------------------- //
+    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_SplitsNonTurnoverAndTurnoverDecreases()
+        public
+        pure
+    {
+        CashFlows memory globalCashFlows = _makeCashFlows(0, 100 ether);
+        AllocationRevenue memory globalRevenue = _makeAllocationRevenue(100 ether, 0);
+        AllocationRevenue memory validatorRevenue = _makeAllocationRevenue(25 ether, 0);
+        Epoch memory validatorEpochLast = _makeEpoch(80 ether, false, false);
+
+        (
+            uint128 target,
+            uint128 net,
+            bool isWithdrawal,
+            uint256 stakeAllocationIncrease,
+            uint256 stakeAllocationDecrease,
+            uint256 turnoverAllocationDecrease
+        ) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
+            globalCashFlows,
+            40 ether,
+            globalRevenue,
+            globalRevenue,
+            validatorRevenue,
+            validatorRevenue,
+            validatorEpochLast,
+            90 ether,
+            180 ether,
+            _makeRawAllocationScoring(200 ether, 60 ether, globalRevenue, globalRevenue, 2 * RAY)
+        );
+
+        assertTrue(isWithdrawal, "decrease should dominate");
+        assertEq(stakeAllocationIncrease, 0, "no stake queue means no increase");
+        assertEq(turnoverAllocationDecrease, 20 ether, "turnover should be distributed by over-allocation share");
+        assertEq(stakeAllocationDecrease, 50 ether, "total decrease should include non-turnover plus turnover");
+        assertEq(net, 50 ether, "net decrease should equal the full decrease");
+        assertEq(target, 30 ether, "target stake should fall by the decrease amount");
+    }
+
+    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_CapsTurnoverToRemainingTarget()
+        public
+        pure
+    {
+        CashFlows memory globalCashFlows = _makeCashFlows(0, 100 ether);
+        AllocationRevenue memory globalRevenue = _makeAllocationRevenue(40 ether, 0);
+        AllocationRevenue memory validatorRevenue = _makeAllocationRevenue(10 ether, 0);
+        Epoch memory validatorEpochLast = _makeEpoch(80 ether, false, false);
+
+        (
+            uint128 target,
+            uint128 net,
+            bool isWithdrawal,
+            uint256 stakeAllocationIncrease,
+            uint256 stakeAllocationDecrease,
+            uint256 turnoverAllocationDecrease
+        ) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
+            globalCashFlows,
+            25 ether,
+            globalRevenue,
+            globalRevenue,
+            validatorRevenue,
+            validatorRevenue,
+            validatorEpochLast,
+            80 ether,
+            100 ether,
+            _makeRawAllocationScoring(100 ether, 55 ether, globalRevenue, globalRevenue, RAY)
+        );
+
+        assertTrue(isWithdrawal, "mixed unstake demand should still withdraw");
+        assertEq(stakeAllocationIncrease, 0, "no stake queue means no increase");
+        assertEq(stakeAllocationDecrease, 80 ether, "combined decrease must be capped to validator target");
+        assertEq(turnoverAllocationDecrease, 20 ether, "turnover should only use room left after non-turnover");
+        assertEq(net, 80 ether, "net decrease should not exceed target stake");
+        assertEq(target, 0, "target should floor at zero without underflowing");
+    }
+
+    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_ZeroOverallocationDenominatorClearsTurnover()
+        public
+        pure
+    {
+        CashFlows memory globalCashFlows = _makeCashFlows(0, 40 ether);
+        AllocationRevenue memory revenue = _makeAllocationRevenue(1 ether, 0);
+        Epoch memory validatorEpochLast = _makeEpoch(80 ether, false, false);
+
+        (
+            uint128 target,
+            uint128 net,
+            bool isWithdrawal,
+            ,
+            uint256 stakeAllocationDecrease,
+            uint256 turnoverAllocationDecrease
+        ) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
+            globalCashFlows,
+            40 ether,
+            revenue,
+            revenue,
+            revenue,
+            revenue,
+            validatorEpochLast,
+            0,
+            0,
+            _makeAllocationScoring(80 ether, 0, 0, 2 * RAY)
+        );
+
+        assertTrue(isWithdrawal, "zero net still resolves to withdrawal branch");
+        assertEq(turnoverAllocationDecrease, 0, "turnover must not be assigned when denominator is zero");
+        assertEq(stakeAllocationDecrease, 0, "no non-turnover availability means no decrease");
+        assertEq(net, 0, "net should remain unchanged");
+        assertEq(target, validatorEpochLast.targetStakeAmount, "target should remain unchanged");
+    }
+
+    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_PreservesGrossTurnoverAcrossNetting()
+        public
+        pure
+    {
+        (
+            uint128 target,
+            uint128 net,
+            bool isWithdrawal,
+            uint256 stakeAllocationIncrease,
+            uint256 stakeAllocationDecrease,
+            uint256 turnoverAllocationDecrease
+        ) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
+            _makeCashFlows(20 ether, 45 ether),
+            40 ether,
+            _makeAllocationRevenue(0, 10 ether),
+            _makeAllocationRevenue(0, 10 ether),
+            _makeAllocationRevenue(0, 5 ether),
+            _makeAllocationRevenue(0, 5 ether),
+            _makeEpoch(100 ether, false, false),
+            20 ether,
+            40 ether,
+            _makeRawAllocationScoring(
+                100 ether, 80 ether, _makeAllocationRevenue(0, 10 ether), _makeAllocationRevenue(0, 10 ether), RAY
+            )
+        );
+
+        assertTrue(isWithdrawal, "the decrease branch should be taken");
+        assertEq(stakeAllocationIncrease, 10 ether, "weighted inflow should still be computed normally");
+        assertEq(stakeAllocationDecrease, 27.5 ether, "gross decrease should include both withdrawal classes");
+        assertEq(turnoverAllocationDecrease, 25 ether, "turnover should remain gross after netting");
+        assertEq(net, 17.5 ether, "only the executable instruction should be netted");
+        assertEq(target, 100 ether - net, "target stake should only fall by the net withdrawal");
+    }
+
+    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_PreservesGrossDecreaseWhenIncreaseWins()
+        public
+        pure
+    {
+        AllocationRevenue memory globalRevenue = _makeAllocationRevenue(0, 100 ether);
+        AllocationRevenue memory validatorRevenue = _makeAllocationRevenue(0, 25 ether);
+
+        (
+            uint128 target,
+            uint128 net,
+            bool isWithdrawal,
+            uint256 stakeAllocationIncrease,
+            uint256 stakeAllocationDecrease,
+            uint256 turnoverAllocationDecrease
+        ) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
+            _makeCashFlows(120 ether, 20 ether),
+            20 ether,
+            globalRevenue,
+            globalRevenue,
+            validatorRevenue,
+            validatorRevenue,
+            _makeEpoch(100 ether, false, false),
+            100 ether,
+            200 ether,
+            _makeRawAllocationScoring(200 ether, 50 ether, globalRevenue, globalRevenue, RAY)
+        );
+
+        assertFalse(isWithdrawal, "the stake increase should win after netting");
+        assertEq(stakeAllocationIncrease, 30 ether, "gross stake allocation should be preserved");
+        assertEq(stakeAllocationDecrease, 20 ether, "gross withdrawal allocation should be preserved");
+        assertEq(turnoverAllocationDecrease, 20 ether, "gross turnover allocation should be preserved");
+        assertEq(net, 10 ether, "executable increase should remain net");
+        assertEq(target, 110 ether, "target should include only the net increase");
+    }
+
+    function test_StakeAllocationLib_calculateValidatorEpochStakeDelta_DustThresholdBlocksIncrease() public pure {
+        CashFlows memory globalCashFlows = _makeCashFlows(uint120(DUST_THRESHOLD), 0);
+        AllocationRevenue memory globalRevenue = _makeAllocationRevenue(2_000_000_000, 0);
+        AllocationRevenue memory validatorRevenue = _makeAllocationRevenue(1_000_000_001, 0);
+        Epoch memory validatorEpochLast = _makeEpoch(7 ether, false, false);
+
+        (uint128 target, uint128 net, bool isWithdrawal,,,) = StakeAllocationLib.calculateValidatorEpochStakeDelta(
+            globalCashFlows,
+            0,
+            globalRevenue,
+            globalRevenue,
+            validatorRevenue,
+            validatorRevenue,
+            validatorEpochLast,
+            0,
+            0,
+            _makeRawAllocationScoring(7 ether, 0, globalRevenue, globalRevenue, RAY)
+        );
+
+        assertTrue(isWithdrawal, "zero/zero tie still returns withdrawal");
+        assertEq(net, 0, "dust-threshold queue should not produce stake-in");
+        assertEq(target, validatorEpochLast.targetStakeAmount, "target should remain unchanged");
+    }
 
     function test_StakeAllocationLib_getValidatorAmountAvailableToUnstakeSnapshot_NoDeposits_ReturnsTarget()
         public
+        pure
     {
-        Epoch memory validatorEpoch_Last = _makeEpoch(1_000_000, false, false);
-        Epoch memory validatorEpoch_LastLast = _makeEpoch(1_000_000, false, false);
-        StakingEscrow memory validatorPendingEscrow_Last = _makeStakingEscrow(600_000, 0);
-        StakingEscrow memory validatorPendingEscrow_LastLast = _makeStakingEscrow(700_000, 0);
+        Epoch memory validatorEpochLast = _makeEpoch(1_000_000, false, false);
+        Epoch memory validatorEpochLastLast = _makeEpoch(1_000_000, false, false);
 
         uint256 amount = StakeAllocationLib.getValidatorAmountAvailableToUnstakeSnapshot(
-            validatorEpoch_Last,
-            validatorEpoch_LastLast,
-            validatorPendingEscrow_Last,
-            validatorPendingEscrow_LastLast
+            validatorEpochLast,
+            validatorEpochLastLast,
+            _makeStakingEscrow(600_000, 0),
+            _makeStakingEscrow(700_000, 0)
         );
-        assertEq(amount, validatorEpoch_Last.targetStakeAmount, "no deposits -> full target available");
+
+        assertEq(amount, validatorEpochLast.targetStakeAmount, "no deposits leaves full stake available");
     }
 
-    function test_StakeAllocationLib_getValidatorAmountAvailableToUnstakeSnapshot_LastDeposit_SubtractsSaturating()
-        public
-    {
-        Epoch memory validatorEpoch_Last = _makeEpoch(1_000_000, true, false);
-        Epoch memory validatorEpoch_LastLast = _makeEpoch(1_000_000, false, false);
-        StakingEscrow memory validatorPendingEscrow_Last = _makeStakingEscrow(600_000, 0);
-        StakingEscrow memory validatorPendingEscrow_LastLast = _makeStakingEscrow(0, 0);
-
+    function test_StakeAllocationLib_getValidatorAmountAvailableToUnstakeSnapshot_BothDepositsSubtract() public pure {
         uint256 amount = StakeAllocationLib.getValidatorAmountAvailableToUnstakeSnapshot(
-            validatorEpoch_Last,
-            validatorEpoch_LastLast,
-            validatorPendingEscrow_Last,
-            validatorPendingEscrow_LastLast
+            _makeEpoch(1_000_000, true, false),
+            _makeEpoch(1_000_000, true, true),
+            _makeStakingEscrow(400_000, 0),
+            _makeStakingEscrow(300_000, 0)
         );
-        assertEq(amount, 400_000, "subtracts last pending staking");
 
-        validatorPendingEscrow_Last = _makeStakingEscrow(2_000_000, 0);
-        amount = StakeAllocationLib.getValidatorAmountAvailableToUnstakeSnapshot(
-            validatorEpoch_Last,
-            validatorEpoch_LastLast,
-            validatorPendingEscrow_Last,
-            validatorPendingEscrow_LastLast
-        );
-        assertEq(amount, 0, "saturates to zero when pending exceeds target");
+        assertEq(amount, 300_000, "last and boundary last-last deposits should both reduce availability");
     }
 
-    function test_StakeAllocationLib_getValidatorAmountAvailableToUnstakeSnapshot_LastLastBoundaryDeposit_Subtracts()
-        public
-    {
-        Epoch memory validatorEpoch_Last = _makeEpoch(1_000_000, false, false);
-        Epoch memory validatorEpoch_LastLast = _makeEpoch(1_000_000, true, true);
-        StakingEscrow memory validatorPendingEscrow_Last = _makeStakingEscrow(0, 0);
-        StakingEscrow memory validatorPendingEscrow_LastLast = _makeStakingEscrow(300_000, 0);
-
-        uint256 amount = StakeAllocationLib.getValidatorAmountAvailableToUnstakeSnapshot(
-            validatorEpoch_Last,
-            validatorEpoch_LastLast,
-            validatorPendingEscrow_Last,
-            validatorPendingEscrow_LastLast
-        );
-        assertEq(amount, 700_000, "subtracts lastLast pending staking when boundary");
-    }
-
-    function test_StakeAllocationLib_getValidatorAmountAvailableToUnstakeSnapshot_LastLastNonBoundary_Ignores()
-        public
-    {
-        Epoch memory validatorEpoch_Last = _makeEpoch(1_000_000, false, false);
-        Epoch memory validatorEpoch_LastLast = _makeEpoch(1_000_000, true, false);
-        StakingEscrow memory validatorPendingEscrow_Last = _makeStakingEscrow(0, 0);
-        StakingEscrow memory validatorPendingEscrow_LastLast = _makeStakingEscrow(300_000, 0);
-
-        uint256 amount = StakeAllocationLib.getValidatorAmountAvailableToUnstakeSnapshot(
-            validatorEpoch_Last,
-            validatorEpoch_LastLast,
-            validatorPendingEscrow_Last,
-            validatorPendingEscrow_LastLast
-        );
-        assertEq(amount, validatorEpoch_Last.targetStakeAmount, "non-boundary lastLast deposit ignored");
-    }
-
-    function test_StakeAllocationLib_getValidatorAmountAvailableToUnstakeSnapshot_BothDeposits_SubtractsBoth()
-        public
-    {
-        Epoch memory validatorEpoch_Last = _makeEpoch(1_000_000, true, false);
-        Epoch memory validatorEpoch_LastLast = _makeEpoch(1_000_000, true, true);
-        StakingEscrow memory validatorPendingEscrow_Last = _makeStakingEscrow(400_000, 0);
-        StakingEscrow memory validatorPendingEscrow_LastLast = _makeStakingEscrow(300_000, 0);
-
-        uint256 amount = StakeAllocationLib.getValidatorAmountAvailableToUnstakeSnapshot(
-            validatorEpoch_Last,
-            validatorEpoch_LastLast,
-            validatorPendingEscrow_Last,
-            validatorPendingEscrow_LastLast
-        );
-        assertEq(amount, 300_000, "subtracts last and boundary lastLast pending staking");
-    }
-
-    // --------------------------------------------- //
-    //     getGlobalAmountAvailableToUnstake()       //
-    // --------------------------------------------- //
-
-    function test_StakeAllocationLib_getGlobalAmountAvailableToUnstake_SubtractsPendingSaturating() public {
+    function test_StakeAllocationLib_getGlobalAmountAvailableToUnstake_SubtractsPendingSaturating() public pure {
         WorkingCapital memory globalCapital = _makeWorkingCapital(5_000_000, 0);
-        StakingEscrow memory globalPending = _makeStakingEscrow(1_000_000, 2_000_000);
 
-        uint256 amount = StakeAllocationLib.getGlobalAmountAvailableToUnstake(globalCapital, globalPending);
-        assertEq(amount, 2_000_000, "staked - (pendingStake + pendingUnstake)");
+        uint256 amount =
+            StakeAllocationLib.getGlobalAmountAvailableToUnstake(globalCapital, _makeStakingEscrow(1_000_000, 2_000_000));
+        assertEq(amount, 2_000_000, "staked minus pending stake and unstake");
 
-        // Equal -> zero
-        globalPending = _makeStakingEscrow(2_500_000, 2_500_000);
-        amount = StakeAllocationLib.getGlobalAmountAvailableToUnstake(globalCapital, globalPending);
-        assertEq(amount, 0, "equal pending saturates to zero");
-
-        // Over -> zero
-        globalPending = _makeStakingEscrow(3_000_000, 3_000_000);
-        amount = StakeAllocationLib.getGlobalAmountAvailableToUnstake(globalCapital, globalPending);
-        assertEq(amount, 0, "over-subtraction saturates to zero");
+        amount = StakeAllocationLib.getGlobalAmountAvailableToUnstake(globalCapital, _makeStakingEscrow(3_000_000, 3_000_000));
+        assertEq(amount, 0, "over-subtraction should saturate to zero");
     }
 }

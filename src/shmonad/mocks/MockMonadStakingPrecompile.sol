@@ -140,6 +140,7 @@ contract MockMonadStakingPrecompile is IMonadStaking {
     uint64 private s_epoch; // simulated epoch counter maintained via harness call
     bool private s_inEpochDelayPeriod; // mirrors boundary window flag from the host
     bool private s_forceWithdrawalNotReady; // harness flag to simulate boundary-induced delays
+    bool private s_forceDelegatorReadFailure; // harness flag to exercise fail-closed reconciliation
     uint64 private s_stubbedProposerValId; // optional override for fork-mode tests
 
     mapping(uint64 => Validator) private s_validators; // valId => validator metadata
@@ -389,9 +390,7 @@ contract MockMonadStakingPrecompile is IMonadStaking {
         }
         delete s_withdrawals[valId][msg.sender][withdrawalId];
 
-        if (address(this).balance < payout) revert SolvencyError();
-        (bool success,) = payable(msg.sender).call{ value: payout }("");
-        if (!success) revert SolvencyError();
+        _sendTokens(msg.sender, payout);
 
         emit Withdraw(valId, msg.sender, withdrawalId, payout, s_epoch);
         return true;
@@ -410,11 +409,9 @@ contract MockMonadStakingPrecompile is IMonadStaking {
             return true;
         }
 
-        if (address(this).balance < rewards) revert SolvencyError();
         position.rewards = 0;
 
-        (bool success,) = payable(msg.sender).call{ value: rewards }("");
-        if (!success) revert SolvencyError();
+        _sendTokens(msg.sender, rewards);
 
         emit ClaimRewards(valId, msg.sender, rewards);
         return true;
@@ -527,14 +524,16 @@ contract MockMonadStakingPrecompile is IMonadStaking {
             uint64 nextDeltaEpoch
         )
     {
+        if (s_forceDelegatorReadFailure) revert UnknownDelegator();
         DelegatorPosition storage position = s_delegators[valId][delegator];
         stake = position.stake;
         accRewardPerToken = position.lastAccumulator;
         unclaimedRewards = position.rewards;
         deltaStake = position.deltaStake;
         nextDeltaStake = position.nextDeltaStake;
-        deltaEpoch = position.deltaEpoch;
-        nextDeltaEpoch = position.nextDeltaEpoch;
+        // Public precompile reads use the same epoch domain as getEpoch(); only the mock's storage is offset.
+        deltaEpoch = position.deltaEpoch == 0 ? 0 : position.deltaEpoch + INITIAL_INTERNAL_EPOCH;
+        nextDeltaEpoch = position.nextDeltaEpoch == 0 ? 0 : position.nextDeltaEpoch + INITIAL_INTERNAL_EPOCH;
     }
 
     /// @notice Enumerate validator IDs delegated to by a given address.
@@ -616,7 +615,8 @@ contract MockMonadStakingPrecompile is IMonadStaking {
         if (!req.exists) return (0, 0, 0);
         withdrawalAmount = req.amount;
         accRewardPerToken = req.accumulator;
-        withdrawEpoch = req.epoch;
+        // Snapshot seeds are converted into the mock's offset storage domain; public reads must match the host epoch.
+        withdrawEpoch = req.epoch == 0 ? 0 : req.epoch + INITIAL_INTERNAL_EPOCH;
     }
 
     /// @notice Page through the consensus valset with the precompile's fixed page size.
@@ -714,11 +714,23 @@ contract MockMonadStakingPrecompile is IMonadStaking {
         s_forceWithdrawalNotReady = enabled;
     }
 
+    /// @notice Test hook to make delegator reads fail without mutating the native position.
+    function harnessSetDelegatorReadFailure(bool enabled) external {
+        s_forceDelegatorReadFailure = enabled;
+    }
+
     /// @notice Test hook to override the stored withdrawal epoch for a pending request.
     function harnessSetWithdrawalEpoch(uint64 valId, address delegator, uint8 withdrawalId, uint64 epoch) external {
         WithdrawalRequestInternal storage request = s_withdrawals[valId][delegator][withdrawalId];
         if (!request.exists) revert UnknownWithdrawalId();
         request.epoch = epoch;
+    }
+
+    /// @notice Test hook to simulate a short or surplus settlement without replacing the whole withdrawal record.
+    function harnessSetWithdrawalAmount(uint64 valId, address delegator, uint8 withdrawalId, uint256 amount) external {
+        WithdrawalRequestInternal storage request = s_withdrawals[valId][delegator][withdrawalId];
+        if (!request.exists) revert UnknownWithdrawalId();
+        request.amount = amount;
     }
 
     /// @notice Test hook to apply rewards as if they were injected by the runtime.
@@ -775,6 +787,13 @@ contract MockMonadStakingPrecompile is IMonadStaking {
         if (epoch < INITIAL_INTERNAL_EPOCH) revert InvalidInput();
         s_epoch = epoch - INITIAL_INTERNAL_EPOCH;
         s_inEpochDelayPeriod = inDelayPeriod;
+    }
+
+    /// @notice Test hook to model native consensus removal without deleting delegator positions.
+    function harnessSetConsensusMembership(uint64 valId, bool isMember) external {
+        Validator storage validator = _mustGetValidator(valId);
+        _setConsensusMembership(valId, isMember);
+        validator.consensusStake = isMember ? validator.activeStake : 0;
     }
 
     /// @notice Bulk seed helper for validator views.
@@ -1090,6 +1109,16 @@ contract MockMonadStakingPrecompile is IMonadStaking {
         }
     }
 
+    /// @dev The native host adjusts account balances directly; staking payouts do not execute recipient code.
+    function _sendTokens(address recipient, uint256 amount) internal {
+        uint256 precompileBalance = address(this).balance;
+        if (precompileBalance < amount) revert SolvencyError();
+
+        uint256 recipientBalance = recipient.balance;
+        vm.deal(address(this), precompileBalance - amount);
+        vm.deal(recipient, recipientBalance + amount);
+    }
+
     /// @dev Queue stake for activation and bump refcounts so withdrawals read the right accumulator.
     function _scheduleDelegation(
         Validator storage validator,
@@ -1102,13 +1131,8 @@ contract MockMonadStakingPrecompile is IMonadStaking {
     {
         activationEpoch = _nextActivationEpoch();
 
-        if (position.deltaStake == 0) {
-            position.deltaEpoch = activationEpoch;
-            position.deltaStake = amount;
-            _incrementFutureAccumulator(valId, activationEpoch, validator.executionAccumulator);
-        } else if (position.deltaEpoch == activationEpoch) {
-            position.deltaStake += amount;
-        } else {
+        // Native slots encode timing, not insertion order: delay-period stake always targets nextDeltaStake (n + 2).
+        if (s_inEpochDelayPeriod) {
             if (position.nextDeltaStake == 0) {
                 position.nextDeltaEpoch = activationEpoch;
                 position.nextDeltaStake = amount;
@@ -1118,6 +1142,14 @@ contract MockMonadStakingPrecompile is IMonadStaking {
             } else {
                 revert InvalidInput();
             }
+        } else if (position.deltaStake == 0) {
+            position.deltaEpoch = activationEpoch;
+            position.deltaStake = amount;
+            _incrementFutureAccumulator(valId, activationEpoch, validator.executionAccumulator);
+        } else if (position.deltaEpoch == activationEpoch) {
+            position.deltaStake += amount;
+        } else {
+            revert InvalidInput();
         }
     }
 
@@ -1158,6 +1190,12 @@ contract MockMonadStakingPrecompile is IMonadStaking {
     function _updateConsensusMembership(uint64 valId) internal {
         Validator storage validator = s_validators[valId];
         bool shouldBeInConsensus = validator.activeStake >= ACTIVE_VALIDATOR_STAKE;
+        _setConsensusMembership(valId, shouldBeInConsensus);
+        validator.consensusStake = validator.activeStake;
+    }
+
+    /// @dev Updates the paginated consensus set without changing validator stake accounting.
+    function _setConsensusMembership(uint64 valId, bool shouldBeInConsensus) internal {
         uint256 idx = s_consensusIndex[valId];
 
         if (shouldBeInConsensus) {
@@ -1176,8 +1214,6 @@ contract MockMonadStakingPrecompile is IMonadStaking {
             s_consensusValset.pop();
             delete s_consensusIndex[valId];
         }
-
-        validator.consensusStake = validator.activeStake;
     }
 
     /// @dev Update validator flags (stake threshold + withdrawn) and emit if anything changes.

@@ -35,6 +35,9 @@ jobs:
           forge fmt --check
         id: fmt
 
+      - name: Run shMonad Python tests
+        run: python3 -B -m unittest discover -s test/shmonad -p '*_test.py'
+
       - name: Run Forge build
         run: |
           forge build --sizes || true

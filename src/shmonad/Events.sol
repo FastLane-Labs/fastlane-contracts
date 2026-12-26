@@ -13,6 +13,10 @@ abstract contract ShMonadEvents {
     );
     /// @custom:selector 0x14ee26c6
     event CompleteUncommit(uint64 indexed policyID, address indexed account, uint256 amount);
+    /// @custom:selector 0x44483dcf
+    event UncommittingRecommitted(uint64 indexed policyID, address indexed account, uint256 amount);
+    /// @custom:selector 0xb1832e21
+    event CommittedSharesSpentAsUnderlying(uint64 indexed policyID, address indexed account, uint256 shares);
     /// @custom:selector 0x89114bbe
     event UncommitApprovalUpdated(
         uint64 indexed policyID, address indexed account, address indexed completor, uint96 shares
@@ -43,16 +47,6 @@ abstract contract ShMonadEvents {
     event AgentTransferToUncommitted(uint64 indexed policyID, address indexed from, address indexed to, uint256 amount);
     /// @custom:selector 0x63bd79ea
     event AgentWithdrawFromCommitted(uint64 indexed policyID, address indexed from, address indexed to, uint256 amount);
-    /// @custom:selector 0x9740c740
-    event AgentExecuteWithSponsor(
-        uint64 indexed policyID,
-        address indexed payor,
-        address indexed agent,
-        address recipient,
-        uint256 msgValue,
-        uint256 gasLimit,
-        uint256 actualPayorCost
-    );
 
     // --------------------------------------------- //
     //                    Yield                      //
@@ -73,12 +67,8 @@ abstract contract ShMonadEvents {
     event RequestUnstake(address indexed owner, uint256 shares, uint256 amountMon, uint256 completionEpoch);
     /// @custom:selector 0xba4e3b2e
     event CompleteUnstake(address indexed owner, uint256 amountMon);
-    /// @custom:selector 0x3bb7b347
-    event NewEpoch(uint256 epochNumber, uint256 requestedUnstakeAmount, uint256 redeemedUnstakeAmount);
     /// @custom:selector 0x7429a06e
     event ValidatorAdded(uint256 validatorId, address coinbase);
-    /// @custom:selector 0x103d617e
-    event ValidatorRegisteredByAuth(uint64 indexed validatorId, address indexed authAddress);
     /// @custom:selector 0xc62b7381
     event ValidatorNotFoundInActiveSet(
         uint64 validatorId, address coinbase, uint64 internalEpoch, uint256 detectionIndex
@@ -89,24 +79,8 @@ abstract contract ShMonadEvents {
     event InactiveValidatorRewardsRedirected(uint64 indexed validatorId, uint256 amount);
     /// @custom:selector 0x12048e17
     event ValidatorDeactivated(uint256 validatorId);
-    /// @custom:selector 0x7a3a97ee
-    event ValidatorRemoved(uint256 validatorId);
-    /// @custom:selector 0xe397f24f
-    event ValidatorWeightsUpdated(uint256[] validators, uint16[] targetWeights, uint256 totalWeight);
-    /// @custom:selector 0x1af407d3
-    event ValidatorStakeAdded(uint256 indexed validatorId, uint256 amount);
-    /// @custom:selector 0x772cd5a0
-    event ValidatorUnstakeRequested(
-        uint64 indexed withdrawEpoch, uint64 indexed validatorId, uint8 withdrawId, uint256 amount
-    );
     /// @custom:selector 0x831bd670
     event ValidatorUnstakeCompleted(uint256 indexed validatorId, uint256 amount, uint256 withdrawId);
-    /// @custom:selector 0xcf47aa0e
-    event ManualUnstakeRedemption(uint256 redeemedAmount);
-    /// @custom:selector 0x46e18c80
-    event ManualUnstakeInitiation(uint256 amountRequested, uint256 amountUnstaked);
-    /// @custom:selector 0x3215d44f
-    event StakeFromPoolLiquidity(uint256 amountRequested, uint256 amountStaked, uint256 poolLiquidityRemaining);
     /// @custom:selector 0xd1f415bb
     event LowValidatorStakeDeltaOnDecrease(
         address coinbase,
@@ -146,14 +120,6 @@ abstract contract ShMonadEvents {
     event PartialValidatorRewardsPayment(
         uint64 validatorId, uint120 amountSent, uint120 amountRequested, uint256 balance
     );
-    /// @custom:selector 0x6d990c2c
-    event InsufficientActiveDelegatedBalance(
-        address coinbase,
-        uint64 validatorId,
-        uint64 globalEpoch,
-        uint256 expectedWithdrawAmount,
-        uint256 actualWithdrawAmount
-    );
     /// @custom:selector 0xb14d34e3
     event WithdrawSettlementDelayed(
         address coinbase,
@@ -177,6 +143,10 @@ abstract contract ShMonadEvents {
     event ReservesIncreasedByExcessQueueCapacity(uint256 netToReserves);
     /// @custom:selector 0x46360e9d
     event UnstakingQueueExceedsUnstakableAmount(uint256 queueForUnstake, uint256 unstakableAmount);
+    /// @custom:selector 0x489f5f74
+    event UnstakingDustQueueRolledForward(
+        uint64 epoch, uint256 amountRolled, uint256 remainingQueueForUnstake, uint256 nextQueueForUnstake
+    );
     /// @custom:selector 0x775610ca
     event StakeUnassignableNoGlobalRevenue(uint256 queueToStake);
     /// @custom:selector 0x6b2dd4fd
@@ -190,10 +160,10 @@ abstract contract ShMonadEvents {
     event UnexpectedNoValidators(uint64 epoch, uint256 queueToStakeRolled, uint256 queueForUnstakeRolled);
     /// @custom:selector 0x8bd0ad85
     event UnexpectedGoodwill(uint64 epoch, uint256 goodwillAmount);
-    /// @custom:selector 0xac4800e6
-    event UnexpectedSurplusOnUnstakeSettle(uint256 expectedAmount, uint256 actualAmount, uint256 actionIndex);
-    /// @custom:selector 0x10b27955
-    event UnexpectedDeficitOnUnstakeSettle(uint256 expectedAmount, uint256 actualAmount, uint256 actionIndex);
+    /// @custom:selector 0xc1c30cfc
+    event UnexpectedPooledWithdrawalDeficit(
+        uint64 valId, uint64 shMonEpoch, uint256 expectedAmount, uint256 actualAmount
+    );
     /// @custom:selector 0x5dc5856f
     event UnexpectedFailureInitiateStake(
         address coinbase, uint64 valId, uint128 nextTargetStakeAmount, uint128 netAmount
@@ -235,6 +205,10 @@ abstract contract ShMonadEvents {
         uint256 depositsExpected,
         uint256 depositsActual
     );
+    /// @custom:selector 0xa17e0e2a
+    event UnexpectedPrincipalStakeDeficit(
+        uint64 valId, uint64 shMonEpoch, uint256 totalExpected, uint256 totalActual, uint256 principalDeficit
+    );
     /// @custom:selector 0x7b176f9f
     event UnexpectedStakeWithdrawalsExpectedIsNotActual(
         uint64 valId, uint64 shMonEpoch, uint256 withdrawalsExpected, uint256 withdrawalsActual
@@ -255,11 +229,43 @@ abstract contract ShMonadEvents {
     // --------------------------------------------- //
     //           DirectDelegation events             //
     // --------------------------------------------- //
+    /// @custom:selector 0x769214df
+    event ZeroYieldTokenConfigured(address indexed token);
     /// @custom:selector 0x71342ff6
     event Delegate(uint256 indexed validatorId, address indexed account, uint256 assets, uint256 vShares);
     /// @custom:selector 0x837cc87f
     event Undelegate(
         uint256 indexed validatorId, address indexed account, uint256 vShares, uint256 assets, uint256 shares
+    );
+    /// @custom:selector 0xe4cae5f8
+    event DepositIsolated(
+        uint64 indexed validatorId, address indexed caller, address indexed receiver, uint256 assets, uint256 vShares
+    );
+    /// @custom:selector 0x487e3c98
+    event RequestUnstakeIsolated(
+        uint64 indexed validatorId, address indexed owner, uint256 vShares, uint256 amountMon, uint64 completionEpoch
+    );
+    /// @custom:selector 0xd0e69807
+    event CompleteUnstakeIsolated(uint64 indexed validatorId, address indexed owner, uint256 amountMon);
+    /// @custom:selector 0xa341aecb
+    event IsolatedRedemptionDustWrittenOff(
+        uint64 indexed validatorId,
+        address indexed owner,
+        uint256 requestedAmountMon,
+        uint256 paidAmountMon,
+        uint256 writtenOffAmountMon
+    );
+    /// @custom:selector 0x1d00b4ae
+    event ClaimDeactivatedIsolated(
+        uint64 indexed validatorId, address indexed owner, address indexed receiver, uint256 vShares, uint256 amountMon
+    );
+    /// @custom:selector 0x0ebbe6b2
+    event ValidatorIsolatedWithdrawalRequested(uint64 indexed validatorId, uint8 withdrawalId, uint256 amountMon);
+    /// @custom:selector 0x67bcedbb
+    event ValidatorIsolatedWithdrawalCompleted(uint64 indexed validatorId, uint8 withdrawalId, uint256 amountMon);
+    /// @custom:selector 0xf93ee8b0
+    event IsolatedRewardsQueued(
+        uint64 indexed validatorId, uint256 grossAmount, uint256 netAmount, uint256 commissionAmount
     );
 
     /// @custom:selector 0xa00ba9b9
@@ -268,12 +274,6 @@ abstract contract ShMonadEvents {
     // --------------------------------------------- //
     //           AtomicUnstakePool events            //
     // --------------------------------------------- //
-    /// @custom:selector 0x8f94362b
-    event PoolTargetLiquidityPercentageSet(uint256 oldPercentage, uint256 newPercentage);
-    /// @custom:selector 0xc5c7c2ed
-    event PoolLiquidityUpdated(uint256 currentLiquidity, uint256 targetLiquidity);
-    /// @custom:selector 0xd4988aaa
-    event UnstakeFeeEnabledSet(bool enabled);
     /// @custom:selector 0x17295cc5
     event FeeCurveUpdated(
         uint256 oldSlopeRateRay, uint256 oldYInterceptRay, uint256 newSlopeRateRay, uint256 newYInterceptRay
@@ -286,6 +286,31 @@ abstract contract ShMonadEvents {
     event AdminCommissionClaimedAsShares(address indexed recipient, uint256 assets, uint256 shares);
     /// @custom:selector 0x661833a2
     event CoinbaseContractUpdated(uint64 valId, address oldCoinbase, address newCoinbase);
+    /// @custom:selector 0x41dd65f9
+    event CoinbaseBeaconInitialized(address beacon, address implementation);
+    /// @custom:selector 0xc3754e1c
+    event CoinbaseBeaconImplementationUpgraded(address beacon, address oldImplementation, address newImplementation);
+    /// @custom:selector 0x64e639eb
+    event CodeUpgradeAuthorityUpdated(address indexed oldAuthority, address indexed newAuthority);
+    /// @custom:selector 0x451589bc
+    event CoinbaseMigrationConfigImported(uint64 valId, address oldCoinbase, address newCoinbase);
+    /// @custom:selector 0xf77b90a2
+    event CoinbaseMigrationConfigImportFailed(uint64 valId, address oldCoinbase, address newCoinbase);
+    /// @custom:selector 0x97dd3144
+    event CoinbaseMigrationResidualBalance(uint64 valId, address oldCoinbase, uint256 residualBalance);
+    /// @custom:selector 0x70a7de34
+    event NonStakingRevenueMultiplierUpdated(uint256 oldMultiplierRay, uint256 newMultiplierRay);
+    /// @custom:selector 0xa4f9a5e1
+    event StakingYieldDeadbandUpdated(uint16 oldDeadbandBps, uint16 newDeadbandBps);
+    /// @custom:selector 0x619d58a9
+    event IncludeIsolatedRewardsInStakeAllocationUpdated(bool oldInclude, bool newInclude);
+    /// @custom:selector 0x474ac3b3
+    event TurnoverQueueUpdated(
+        uint64 indexed internalEpoch,
+        uint256 previousTurnoverQueueForUnstake,
+        uint256 newTurnoverQueueForUnstake,
+        uint256 queueForUnstake
+    );
 
     // --------------------------------------------- //
     //           Zero-Yield Tranche events           //

@@ -2,13 +2,13 @@
 pragma solidity >=0.8.28 <0.9.0;
 
 import { Test } from "forge-std/Test.sol";
-import { BaseTest } from "../base/BaseTest.t.sol";
+import { ShMonadBaseTest } from "../base/BaseTest.t.sol";
 import { ShMonad } from "../../src/shmonad/ShMonad.sol";
 import { HoldsLib } from "../../src/shmonad/libraries/HoldsLib.sol";
 import { ShMonadErrors } from "../../src/shmonad/Errors.sol";
 
 /// Holds.t.sol — Standardized tests for transient hold logic via public surface
-contract HoldsTest is BaseTest {
+contract HoldsTest is ShMonadBaseTest {
     address public alice;
     address public bob;
     address public agent1;

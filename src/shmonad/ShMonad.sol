@@ -8,9 +8,17 @@ import { FixedPointMathLib as Math } from "@solady/utils/FixedPointMathLib.sol";
 
 // OVERRIDE STUFF
 import { Policies } from "./Policies.sol";
-import { CommittedData, Delivery, UserUnstakeRequest, AdminValues } from "./Types.sol";
-import { EIP1967_ADMIN_SLOT, OWNER_COMMISSION_ACCOUNT } from "./Constants.sol";
+import { ShMonadStorage } from "./Storage.sol";
+import { CommittedData, Delivery, AdminValues, CurrentLiabilities } from "./Types.sol";
+import {
+    DEFAULT_STAKING_YIELD_DEADBAND_BPS,
+    EIP1967_ADMIN_SLOT,
+    EPOCHS_TRACKED,
+    OWNER_COMMISSION_ACCOUNT
+} from "./Constants.sol";
+import { IHolisticMON } from "./interfaces/IHolisticMON.sol";
 import { AccountingLib } from "./libraries/AccountingLib.sol";
+import { TradUnstakeLib } from "./libraries/TradUnstakeLib.sol";
 
 /// @title ShMonad - Liquid Staking Token on Monad
 /// @notice ShMonad is an LST integrated with the FastLane ecosystem
@@ -21,28 +29,62 @@ contract ShMonad is Policies {
     using SafeCast for uint256;
     using Math for uint256;
 
-    constructor() {
+    constructor(address holisticMonProxy) ShMonadStorage(holisticMonProxy) {
         // Disable initializers on implementation
         _disableInitializers();
     }
 
-    /// @notice Initializes the contract with ownership set to the deployer
-    /// @dev This is part of the OpenZeppelin Upgradeable pattern
-    /// @dev Protected against front-running: constructor disables initializers on implementation
-    /// @dev For proxy upgrades, this must be called via ProxyAdmin.upgradeAndCall()
-    /// @param deployer The address that will own the contract
-    /// @custom:selector 0xc4d66de8
-    function initialize(address deployer) public reinitializer(11) {
-        // Prevent unauthorized initialization during upgrades
-        // Only allow if called by current owner (for upgrades)
-        address _proxyAdmin = _getProxyAdmin();
-        require(msg.sender == _proxyAdmin, UnauthorizedInitializer());
+    /// @notice Initializes ShMonad for either a fresh deployment or the v1.2 upgrade path.
+    /// @dev Fresh deployments run the full module initialization stack. Already-initialized proxies skip the full
+    /// module init path and only install the shared coinbase beacon.
+    /// @dev Protected against front-running: constructor disables initializers on implementation.
+    /// @dev Under TransparentUpgradeableProxy this must be invoked via ProxyAdmin.upgradeAndCall().
+    /// @param owner_ The address that owns the contract on fresh deployment.
+    /// @param codeUpgradeAuthority_ The authority allowed to rotate implementation pointers.
+    /// @custom:selector 0x485cc955
+    function initialize(address owner_, address codeUpgradeAuthority_) public reinitializer(12) {
+        require(msg.sender == _getProxyAdmin(), UnauthorizedInitializer());
+        require(HMON_TOKEN_ADDRESS.code.length != 0, InvalidZeroYieldToken(HMON_TOKEN_ADDRESS));
+        require(IHolisticMON(HMON_TOKEN_ADDRESS).shMonad() == address(this), InvalidZeroYieldToken(HMON_TOKEN_ADDRESS));
+        // Activation stays closed while the proxy runs legacy code. This call atomically proves that this ShMonad
+        // upgrade installed the exact hMON instance before any legacy balance can be surfaced to indexers.
+        IHolisticMON(HMON_TOKEN_ADDRESS).enableActivation();
+        _setCodeUpgradeAuthority(codeUpgradeAuthority_);
+        s_stakeAllocationConfig.stakingYieldDeadbandBps = DEFAULT_STAKING_YIELD_DEADBAND_BPS;
+        // Default-fill snapshot slots so raw zero remains a valid explicit governance value.
+        for (uint256 i; i < EPOCHS_TRACKED; ++i) {
+            s_stakingYieldDeadbandBpsSnapshots[i] = DEFAULT_STAKING_YIELD_DEADBAND_BPS;
+        }
 
-        __EIP712_init("ShMonad", "3");
-        __Ownable_init(deployer);
-        __AtomicUnstakePool_init();
-        __ReentrancyGuardTransient_init();
-        __StakeTracker_init();
+        // Fresh deployments still need the full ShMonad initialization stack. Live pre-beacon proxies already ran
+        // this setup and only need the new shared beacon installed.
+        if (s_admin.internalEpoch == 0) {
+            __EIP712_init("ShMonad", "3");
+            __Ownable_init(owner_);
+            __AtomicUnstakePool_init();
+            __ReentrancyGuardTransient_init();
+            __StakeTracker_init();
+        } else {
+            // Enforce the live-upgrade idle precheck onchain; permissionless cranks can race offchain reads.
+            _assertAllocationRoundIdle();
+
+            // Live pre-allocation upgrades do not have historical split-revenue windows. Set the first split-weighted
+            // allocation round to E+3 so that round reads E+1 and E+2, both populated after the v1.2 upgrade.
+            s_stakeAllocationConfig.splitStartEpoch = s_admin.internalEpoch + 3;
+        }
+
+        emit ZeroYieldTokenConfigured(HMON_TOKEN_ADDRESS);
+
+        // StakeTracker init does not depend on the beacon, so initialize the new v1.2 coinbase subsystem last.
+        __CoinbaseBeacon_init();
+    }
+
+    /// @notice Updates the authority that can perform delayed code upgrades.
+    /// @dev Intended to be called by the current timelock to rotate to a successor timelock.
+    /// @param newAuthority The replacement code-upgrade authority.
+    /// @custom:selector 0x93f8bff5
+    function updateCodeUpgradeAuthority(address newAuthority) external onlyCodeUpgradeAuthority {
+        _setCodeUpgradeAuthority(newAuthority);
     }
 
     /// @dev Returns the proxy admin when running behind a TransparentUpgradeableProxy.
@@ -52,6 +94,13 @@ contract ShMonad is Policies {
         assembly ("memory-safe") {
             _proxyAdmin := sload(EIP1967_ADMIN_SLOT)
         }
+    }
+
+    function _setCodeUpgradeAuthority(address newAuthority) private {
+        require(newAuthority != address(0), ZeroAddress());
+        address oldAuthority = s_codeUpgradeAuthority;
+        s_codeUpgradeAuthority = newAuthority;
+        emit CodeUpgradeAuthorityUpdated(oldAuthority, newAuthority);
     }
 
     // --------------------------------------------- //
@@ -189,6 +238,7 @@ contract ShMonad is Policies {
         external
         nonReentrant
         onlyPolicyAgentAndActive(policyID)
+        cbPooledShareRate
     {
         // Agents cannot instantly uncommit their own or other agents' balances
         require(!_isPolicyAgent(policyID, from), AgentInstantUncommittingDisallowed(policyID, from));
@@ -213,8 +263,7 @@ contract ShMonad is Policies {
             uint256 _grossAssetsCapped;
 
             (_grossAssetsCapped, _feeTaken) = _getGrossCappedAndFeeFromGrossAssets({
-                grossRequested: _grossAssetsWanted,
-                revertIfNetExceedsLiquidity: true
+                grossRequested: _grossAssetsWanted, revertIfNetExceedsLiquidity: true
             });
 
             _assetsToReceive = _grossAssetsCapped - _feeTaken;
@@ -241,15 +290,48 @@ contract ShMonad is Policies {
     //            Unstake Functions                  //
     // --------------------------------------------- //
 
+    /// @notice Returns the current traditional-unstake completion-epoch timing quote for `shares`.
+    /// @dev This view uses the same amount conversion and global redemption-capacity timing logic as `requestUnstake`.
+    /// It does not inspect the caller's traditional-unstake request slots and does not guarantee
+    /// `requestUnstake(shares)` acceptance. The state-changing request can still revert during request validation,
+    /// share-rate checks, legacy request migration, matured compaction, or pending-slot enqueue.
+    /// @param shares The amount of shMON shares to preview for a traditional unstake request.
+    /// @return completionEpoch The internal epoch the current timing model would quote if the request were accepted.
+    /// @custom:selector 0xcfd4ad73
+    function previewRequestUnstake(uint256 shares) external view returns (uint64 completionEpoch) {
+        uint256 amount = previewUnstake(shares);
+        completionEpoch = _calcUnstakeRequestCompletionEpoch(amount);
+    }
+
+    /// @notice Returns the maximum MON amount a new traditional unstake can request without the extra delay.
+    /// @dev `requestUnstake` accepts shares, but the delay rule is applied after those shares are converted to MON.
+    /// Integrators can compare `previewUnstake(shares)` with this amount to explain whether a request currently fits
+    /// in the base completion window, while `previewRequestUnstake(shares)` remains the global timing quote.
+    /// @return amount The current MON amount available before a new request would receive the extra two-epoch delay.
+    /// @custom:selector 0x37ea0bcb
+    function getMaxUnstakeRequestAmountWithoutDelay() external view returns (uint256 amount) {
+        amount = AccountingLib.maximumNewGlobalRedemptionAmount(
+            s_globalCapital, s_globalLiabilities, s_admin, s_globalPending, address(this).balance, s_isolatedTotalAssets
+        );
+    }
+
     /// @notice Requests an unstake of shMON shares for the caller.
     /// @dev Burns the specified amount of shMON shares and queues the corresponding MON for withdrawal.
     /// The unstake request may take multiple epochs to complete depending on queue capacity.
-    /// If the caller has a pending unstake request, the amounts are combined and the completion
-    /// epoch is set to the furthest of the two requests.
+    /// Starting in the v1.2 upgrade, each account can track multiple concurrent requests:
+    /// - requests with the same predicted completion epoch are merged into a single request bucket
+    /// - already-matured requests may be compacted into a dedicated matured bucket to keep pending buckets available
+    /// - `getUnstakeRequest(address)` remains as a compatibility summary over the whole request set
     /// @param shares The amount of shMON shares to unstake.
-    /// @return completionEpoch The internal epoch at which the unstake request can be completed.
+    /// @return completionEpoch The internal epoch at which the newly requested slice can be completed.
     /// @custom:selector 0x23095721
-    function requestUnstake(uint256 shares) external notWhenClosed returns (uint64 completionEpoch) {
+    function requestUnstake(uint256 shares)
+        external
+        notWhenClosed
+        nonReentrant
+        cbPooledShareRate
+        returns (uint64 completionEpoch)
+    {
         completionEpoch = _requestUnstake(shares);
     }
 
@@ -259,43 +341,38 @@ contract ShMonad is Policies {
 
         uint256 amount = previewUnstake(shares);
 
+        // Quote before booking this request as a liability. Existing pending requests already reduce capacity through
+        // redemptionsPayable, while this request should only be delayed if it exceeds the currently safe envelope.
+        completionEpoch = _calcUnstakeRequestCompletionEpoch(amount);
+
         // burn shMON → record request into global trackers
         _burn(msg.sender, shares);
         _afterRequestUnstake(amount);
 
-        // Calculate the internal epoch when the unstake request can be completed
-        completionEpoch = _calcUnstakeRequestCompletionEpoch(amount);
-
-        // Load the user's previous completion epoch to ensure we do not move it backwards
-        uint64 _prevCompletionEpoch = s_unstakeRequests[msg.sender].completionEpoch;
-
-        // We take the furthest completion epoch between the new request and the previous one
-        completionEpoch = uint64(Math.max(completionEpoch, _prevCompletionEpoch));
-
-        // Store the user's cumulative unstaking amount, and the furthest completion epoch
-        s_unstakeRequests[msg.sender].amountMon += amount.toUint128();
-        s_unstakeRequests[msg.sender].completionEpoch = completionEpoch;
+        // Normalize any legacy v1.1 single-slot request and compact matured requests before allocating a pending slot.
+        TradUnstakeLib.prepare(s_unstakeRequests, s_userUnstakesState, msg.sender, s_admin.internalEpoch);
+        TradUnstakeLib.enqueuePendingRequest(s_userUnstakesState, msg.sender, amount.toUint128(), completionEpoch);
 
         emit RequestUnstake(msg.sender, shares, amount, completionEpoch);
     }
 
+    /// @notice Completes every matured traditional unstake request for the caller in a single payout.
+    /// @dev The function normalizes matured requests into a dedicated matured bucket, drains that bucket, and leaves
+    /// later requests untouched. If no request is currently mature, the call reverts with the earliest pending
+    /// completion epoch, which is the effective "oldest request" once requests are bucketed by epoch.
     /// @custom:selector 0x63803b23
-    function completeUnstake() external virtual notWhenClosed nonReentrant {
+    function completeUnstake() external virtual notWhenClosed nonReentrant cbPooledShareRate {
         _completeUnstake(msg.sender);
     }
 
     function _completeUnstake(address account) internal {
-        // pull request
         uint64 _currentInternalEpoch = s_admin.internalEpoch;
-        UserUnstakeRequest memory _unstakeRequest = s_unstakeRequests[account];
-        require(_unstakeRequest.amountMon != 0, NoUnstakeRequestFound());
-        require(
-            _currentInternalEpoch >= _unstakeRequest.completionEpoch,
-            CompletionEpochNotReached(_currentInternalEpoch, _unstakeRequest.completionEpoch)
-        );
+        uint64 _oldestPendingCompletionEpoch =
+            TradUnstakeLib.prepare(s_unstakeRequests, s_userUnstakesState, account, _currentInternalEpoch);
+        uint128 _amount = TradUnstakeLib.consumeMaturedRequests(s_userUnstakesState, account);
 
-        uint128 _amount = _unstakeRequest.amountMon;
-        delete s_unstakeRequests[account];
+        require(_amount != 0 || _oldestPendingCompletionEpoch != type(uint64).max, NoUnstakeRequestFound());
+        require(_amount != 0, CompletionEpochNotReached(_currentInternalEpoch, _oldestPendingCompletionEpoch));
 
         _beforeCompleteUnstake(_amount);
 
@@ -305,6 +382,17 @@ contract ShMonad is Policies {
     }
 
     function _calcUnstakeRequestCompletionEpoch(uint256 amount) internal view returns (uint64 completionEpoch) {
+        return _calcUnstakeRequestCompletionEpoch(amount, s_globalLiabilities);
+    }
+
+    function _calcUnstakeRequestCompletionEpoch(
+        uint256 amount,
+        CurrentLiabilities memory liabilities
+    )
+        internal
+        view
+        returns (uint64 completionEpoch)
+    {
         uint64 _currentInternalEpoch = s_admin.internalEpoch;
         // Worst case: users can `completeUnstake()` [k + 4] internal (ShMonad) epochs after calling `requestUnstake()`
         // where k is the native withdrawal delay (currently 1 Monad epoch)
@@ -317,7 +405,7 @@ contract ShMonad is Policies {
         //  Epoch N+4 collect unstaked amount from validators
         //  Epoch N+5 user can withdraw safely
         uint256 _maxGlobalRedemptionAllowed = AccountingLib.maximumNewGlobalRedemptionAmount(
-            s_globalCapital, s_globalLiabilities, s_admin, s_globalPending, address(this).balance
+            s_globalCapital, liabilities, s_admin, s_globalPending, address(this).balance, s_isolatedTotalAssets
         );
 
         // If the requested amount exceeds the maximum global redemption allowed, the completion epoch is extended by 2
@@ -337,18 +425,152 @@ contract ShMonad is Policies {
         }
     }
 
+    /// @notice Deposits native MON into an isolated stake position for one validator.
+    /// @dev Mints validator-specific vShares to `receiver` and immediately delegates `assets` to `validatorId`.
+    /// The validator must be active, `msg.value` must equal `assets`, and `assets` must meet the staking minimum.
+    /// A contract receiver must be able to transfer native MON from its own balance, for example through a sweep or
+    /// generic execution function: permissionless isolated finalizers can settle MON directly to the vShare owner.
+    /// @param validatorId The validator receiving the isolated stake.
+    /// @param assets The MON amount to stake.
+    /// @param receiver The account receiving validator-specific isolated vShares.
+    /// @return vShares The isolated vShares minted to `receiver`.
+    /// @custom:selector 0xa69749eb
+    function depositIsolated(
+        uint64 validatorId,
+        uint256 assets,
+        address receiver
+    )
+        external
+        payable
+        notWhenClosed
+        notWhenFrozen
+        nonReentrant
+        cbPooledShareRate
+        returns (uint256 vShares)
+    {
+        vShares = _depositIsolated(_msgSender(), validatorId, assets, receiver);
+    }
+
+    /// @notice Requests unstaking of validator-specific isolated vShares.
+    /// @dev Burns the caller's vShares, records a MON-denominated redemption request, and queues isolated validator
+    /// liquidity as needed. Multiple requests from the same account and validator collapse into one request while
+    /// preserving fixed principal and the latest required completion epoch. Partial exits must leave either zero
+    /// isolated shares or a remaining isolated position worth at least `MIN_VALIDATOR_DEPOSIT`.
+    /// @param validatorId The validator whose isolated vShares are being redeemed.
+    /// @param vShares The amount of isolated vShares to redeem.
+    /// @return completionEpoch The internal epoch when the request can be completed.
+    /// @custom:selector 0x2f11c240
+    function requestUnstakeIsolated(
+        uint64 validatorId,
+        uint256 vShares
+    )
+        external
+        notWhenClosed
+        nonReentrant
+        cbPooledShareRate
+        returns (uint64 completionEpoch)
+    {
+        completionEpoch = _requestUnstakeIsolated(_msgSender(), validatorId, vShares);
+    }
+
+    /// @notice Completes the caller's matured isolated unstake request.
+    /// @dev Pays the caller from isolated idle liquidity after the request completion epoch has been reached. A final
+    /// request against a validator with no remaining isolated shares or stake may settle with a sub-dust haircut
+    /// instead of waiting for a possible later isolated credit.
+    /// @param validatorId The validator associated with the isolated unstake request.
+    /// @custom:selector 0x3a6e2a62
+    function completeUnstakeIsolated(uint64 validatorId) external notWhenClosed nonReentrant cbPooledShareRate {
+        _completeUnstakeIsolated(_msgSender(), validatorId);
+    }
+
+    /// @notice Allows anyone to settle an isolated unstake request once it is ready.
+    /// @dev Settlement always pays the original request owner, never the caller. If a normal transfer fails, MON is
+    /// force-sent to the owner's address, so a contract owner must expose a way to recover native MON from its balance.
+    /// A final request against a validator with no remaining isolated shares or stake may settle with a sub-dust
+    /// haircut instead of waiting for a possible later isolated credit.
+    /// @return amountMon The MON actually paid to the request owner.
+    /// @custom:selector 0xda243e6f
+    function completeUnstakeIsolatedFor(
+        uint64 validatorId,
+        address account
+    )
+        external
+        notWhenClosed
+        nonReentrant
+        cbPooledShareRate
+        returns (uint256 amountMon)
+    {
+        amountMon = _completeUnstakeIsolated(account, validatorId, account, true);
+    }
+
+    /// @notice Claims isolated shares directly after a validator has been deactivated and fully idled.
+    /// @dev Available only when the validator is no longer active, all isolated stake has become idle, and no isolated
+    /// redemption requests remain payable. This bypasses the normal request/complete flow for final deactivation
+    /// cleanup.
+    /// @param validatorId The deactivated validator whose isolated shares are being claimed.
+    /// @param vShares The amount of isolated vShares to redeem.
+    /// @param receiver The account receiving the MON payout.
+    /// @return amountMon The MON amount paid to `receiver`.
+    /// @custom:selector 0x6b1bdb96
+    function claimDeactivatedIsolated(
+        uint64 validatorId,
+        uint256 vShares,
+        address receiver
+    )
+        external
+        notWhenClosed
+        nonReentrant
+        cbPooledShareRate
+        returns (uint256 amountMon)
+    {
+        amountMon = _claimDeactivatedIsolated(_msgSender(), validatorId, vShares, receiver);
+    }
+
+    /// @notice Allows anyone to finalize deactivated isolated shares once the validator is fully idle.
+    /// @dev Finalization always pays the share owner, never the caller. This can execute before the owner-selectable
+    /// claim path and force MON to the owner address; contract owners must expose a native-MON sweep or equivalent.
+    /// @custom:selector 0xd6f4ff72
+    function claimDeactivatedIsolatedFor(
+        uint64 validatorId,
+        uint256 vShares,
+        address account
+    )
+        external
+        notWhenClosed
+        nonReentrant
+        cbPooledShareRate
+        returns (uint256 amountMon)
+    {
+        amountMon = _claimDeactivatedIsolated(account, validatorId, vShares, account, true);
+    }
+
     // --------------------------------------------- //
     //        Zero Yield Tranche Functions           //
     // --------------------------------------------- //
 
+    /// @custom:selector 0x46543b9c
+    function transferZeroYieldBalanceFromToken(address from, address to, uint256 amount) external nonReentrant {
+        require(msg.sender == HMON_TOKEN_ADDRESS, NotZeroYieldToken(msg.sender));
+        _transferZeroYieldBalance(from, to, amount);
+    }
+
     /// @notice Deposits assets into the zero-yield tranche, crediting the balance to the receiver
     /// @dev The zero-yield tranche does not earn any yield. Yield earned on the deposited assets go towards boosting
     /// shMON yield. Accounts with zero-yield tranche balances can convert their balances into yield-bearing shMON at
-    /// any time, via `convertZeroYieldTrancheToShMON()`.
+    /// any time, via `convertZeroYieldTrancheToShares()`.
     /// @param assets The amount of underlying assets (MON) to deposit
     /// @param receiver The address receiving the zero-yield tranche shares
     /// @custom:selector 0x8d01c5c8
-    function depositToZeroYieldTranche(uint256 assets, address receiver) external payable notWhenClosed nonReentrant {
+    function depositToZeroYieldTranche(
+        uint256 assets,
+        address receiver
+    )
+        external
+        payable
+        notWhenClosed
+        nonReentrant
+        cbPooledShareRate
+    {
         _depositToZeroYieldTranche(assets, msg.sender, receiver);
     }
 
@@ -357,8 +579,7 @@ contract ShMonad is Policies {
 
         require(msg.value == assets, IncorrectNativeTokenAmountSent());
 
-        // Increase zero-yield tranche balance
-        s_zeroYieldBalances[to] += assets;
+        _increaseZeroYieldBalance(from, to, assets, true);
 
         // Increase total liabilities to reflect the new assets held in the zero-yield tranche
         _admin.totalZeroYieldPayable += uint128(assets);
@@ -368,8 +589,6 @@ contract ShMonad is Policies {
 
         // Persist AdminValues changes to storage
         s_admin = _admin;
-
-        emit DepositToZeroYieldTranche(from, to, assets);
     }
 
     /// @notice Converts zero-yield tranche balances into yield-bearing shMON shares.
@@ -399,6 +618,7 @@ contract ShMonad is Policies {
         address receiver
     )
         external
+        notWhenClosed
         onlyOwner
         nonReentrant
         returns (uint256 shares)
@@ -413,21 +633,19 @@ contract ShMonad is Policies {
         address to
     )
         internal
+        cbPooledShareRate
         returns (uint256 shares)
     {
         AdminValues memory _admin = s_admin;
 
-        require(s_zeroYieldBalances[from] >= assets, InsufficientZeroYieldBalance(s_zeroYieldBalances[from], assets));
+        _decreaseZeroYieldBalance(from, assets);
 
         // Instead of depositing new assets, we decrease totalZeroYieldPayable, which decreases total liabilities. Thus
         // there is still an increase in totalEquity that is commensurate with the increase in totalSupply caused by new
         // shares minted below.
         _admin.totalZeroYieldPayable -= uint128(assets);
 
-        // Decrease the `from` account's zero-yield balance
-        s_zeroYieldBalances[from] -= assets;
-
-        // Logic below is similar to standard `deposit()` logic, but bypasseses maxDeposit and msg.value checks.
+        // Logic below is similar to standard `deposit()` logic, but bypasses maxDeposit and msg.value checks.
         // `false` indicates that msg.value should not be deducted from total assets before calculating shares. Recent
         // revenue will also not be deducted from total assets.
         shares = _previewDeposit(assets, false);

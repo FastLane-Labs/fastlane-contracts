@@ -1,20 +1,26 @@
 [profile.default]
-  optimizer_runs = 50
-  timeout = 30000
+  optimizer = true
+  optimizer_runs = 200
+  # The largest test harness embeds multiple implementations and exceeds the mainnet contract limit.
+  code_size_limit = 524288
+  chain_id = 143
   block_gas_limit = 300000000
   gas_limit = 3000000000
   gas_price = 2000000000
-  solc_version = "0.8.28"
+  solc_version = "0.8.30"
   evm_version = "cancun"
   via_ir = true
   isolate = false
   gas_reports = ["ShMonad"]
   fs_permissions = [{ access = "read-write", path = "./"}]
-  json = true
 
 [profile.ci]
   fuzz = { runs = 10_000 }
   verbosity = 3
+
+[profile.fork]
+  fuzz = { runs = 100 }
+  invariant = { runs = 100 }
 
 [fmt]
   bracket_spacing = true
@@ -25,6 +31,21 @@
   quote_style = "double"
   tab_width = 4
   wrap_comments = true
-  ignore = ["./**/*.t.sol", "src/atlas/core/Storage.sol", "src/task-manager/core/Storage.sol"]
+  # Preserve the exact source bytes in the v1.2 compiler metadata.
+  ignore = [
+    "./**/*.t.sol",
+    "src/atlas/core/Storage.sol",
+    "src/task-manager/core/Storage.sol",
+    "src/shmonad/Coinbase.sol",
+    "src/shmonad/CoinbaseUpgradeable.sol",
+    "src/shmonad/FLERC4626.sol",
+    "src/shmonad/Policies.sol",
+    "src/shmonad/PrecompileHelpers.sol",
+    "src/shmonad/ShMonad.sol",
+    "src/shmonad/StakeTracker.sol",
+    "src/shmonad/ValidatorRegistry.sol",
+    "src/shmonad/interfaces/IShMonad.sol",
+    "src/shmonad/libraries/StakeAllocationLib.sol",
+  ]
 
 # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options

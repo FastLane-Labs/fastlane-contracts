@@ -408,6 +408,15 @@ library FeeLib {
         gross = targetNet + feeAligned;
         fee = feeAligned;
 
+        // The forward solver's tick snap depends on the final gross, not only on grossSeed. Around integer plateau
+        // boundaries, moving from grossSeed to targetNet + feeAligned can advance the forward-selected fee by 1 wei.
+        // Re-price the final candidate and bump once if it would otherwise under-deliver the requested net.
+        uint256 feeAtGross = _linearFeeAtGross(gross, u0, dUMax, L, c, m, minFeeWei);
+        if (gross < feeAtGross || gross - feeAtGross < targetNet) {
+            gross = targetNet + feeAtGross;
+            fee = feeAtGross;
+        }
+
         // Enforce minimality envelope: net(gross - 1) < targetNet.
         if (gross > 0) {
             uint256 feeMinus = _linearFeeAtGross(gross - 1, u0, dUMax, L, c, m, minFeeWei);

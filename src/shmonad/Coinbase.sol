@@ -6,7 +6,6 @@ import { SafeCastLib } from "@solady/utils/SafeCastLib.sol";
 import { FixedPointMathLib as Math } from "@solady/utils/FixedPointMathLib.sol";
 import { ReentrancyGuardTransient } from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 
-import { IMonadStaking } from "./interfaces/IMonadStaking.sol";
 import { ICoinbase } from "./interfaces/ICoinbase.sol";
 import {
     STAKING,
@@ -58,16 +57,14 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
     error AuthAddressNotChanged();
     /// @custom:selector 0xd48c2547
     error RewardFailed();
-    /// @custom:selector 0x4cd921bb
-    error CommissionFailed();
-    /// @custom:selector 0x77f4312b
-    error DonationFailed();
     /// @custom:selector 0xd8707052
     error RecipientCannotBeZeroAddress();
     /// @custom:selector 0x19708e71
     error ValidatorNotFoundInPrecompile(uint64 validatorId);
     /// @custom:selector 0x193baad9
     error MEVMustExceedZero();
+    /// @custom:selector 0xe99e8784
+    error LegacyCoinbaseUnsupported();
 
     /// @custom:selector 0x36914845
     event PriorityCommissionRateUpdated(uint256 oldCommissionRate, uint256 newCommissionRate);
@@ -80,6 +77,20 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
     event CommissionRecipientUpdated(address oldRecipient, address newRecipient);
     /// @custom:selector 0xc0bb63ce
     event AuthAddressUpdated(address oldAuthAddress, address newAuthAddress);
+    /// @custom:selector 0xab1f5903
+    event MEVReceived(uint256 grossAmount, uint256 commission, uint256 rewards);
+    /// @custom:selector 0xbb2aed38
+    event CoinbaseSettled(
+        uint256 priorityFees,
+        uint256 priorityCommission,
+        uint256 priorityDonation,
+        uint256 priorityStakers,
+        uint256 totalRewardsPaid,
+        uint256 totalCommissionPaid,
+        uint256 totalDonationPaid,
+        uint256 unpaidRewards,
+        uint256 unpaidCommission
+    );
 
     constructor(uint64 valId) {
         VAL_ID = valId;
@@ -105,6 +116,11 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
 
     receive() external payable { }
 
+    /// @custom:selector 0xd7eecc7e
+    function initialize(uint64, address) external pure returns (bool) {
+        revert LegacyCoinbaseUnsupported();
+    }
+
     modifier onlyAuthAddress() {
         require(msg.sender == s_config.authAddress, OnlyAuthAddress());
         _;
@@ -120,6 +136,8 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
         _;
     }
 
+    /// @dev ShMonad does not snapshot the coinbase MEV rate when it creates `rewardsPayable`;
+    /// this function applies the live settlement-time rate.
     /// @custom:selector 0xbeac7323
     function handleMEVPayable() external payable onlyShMonad nonReentrant {
         require(msg.value > 0, MEVMustExceedZero());
@@ -134,10 +152,15 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
         _unpaid.commission += _mevCommissionToValidator.toUint120();
         _unpaid.rewards += _netMEV.toUint120();
         s_unpaid = _unpaid;
+
+        emit MEVReceived(_grossMEV, _mevCommissionToValidator, _netMEV);
     }
 
     /// @dev This is called during `_crankValidator()` in ShMonad, so should never revert.
     /// @custom:selector 0xc33fb877
+    /// @dev Rewards and validator commission are tracked in unpaid buffers on partial failure. Donation is
+    /// best-effort only: if the ShMonad transfer fails, the MON remains in this contract's raw balance and is
+    /// re-split by the next `process()` call rather than being tracked as dedicated unpaid donation debt.
     function process() external onlyShMonad nonReentrant returns (bool success) {
         // Strategy:
         // 1) Split current balance (excluding previously unpaid) into commission, donation, rewards.
@@ -159,9 +182,12 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
         _currentBalance -= _arrearsTotal;
 
         // Calculate the commission
-        uint256 _validatorCommission = (_currentBalance * _config.priorityCommissionRate / SCALE);
+        uint256 _priorityCommission = (_currentBalance * _config.priorityCommissionRate / SCALE);
         uint256 _shMonadDonation = _currentBalance * _config.donationRate / SCALE;
-        uint256 _rewardPortion = _currentBalance - _validatorCommission - _shMonadDonation;
+        uint256 _priorityStakers = _currentBalance - _priorityCommission - _shMonadDonation;
+
+        uint256 _validatorCommission = _priorityCommission;
+        uint256 _rewardPortion = _priorityStakers;
 
         _validatorCommission += _unpaidCommission;
         _rewardPortion += _unpaidRewards;
@@ -176,28 +202,32 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
             _rewardRemainder = _rewardPortion - _rewardPayout;
         }
 
-        // Attempt rewards (single call, capped) and commission/donation independently; track partial success.
+        // Attempt rewards (single call, capped) and commission/donation independently. Only rewards and validator
+        // commission are tracked as unpaid on failure; donation is best-effort and remains as raw balance.
         bool _rewardsSucceeded = false;
         if (_canPayRewards) {
             try this.sendRewardsToDelegates(_rewardPayout) {
                 _rewardsSucceeded = true;
-                _unpaidRewards = _rewardRemainder.toUint128();
+                _unpaidRewards = _rewardRemainder.toUint120();
                 if (_unpaidRewards > 0 || _unpaid.rewards > 0) _updateUnpaidBalances = true;
             } catch {
-                _unpaidRewards = _rewardPortion.toUint128();
+                _unpaidRewards = _rewardPortion.toUint120();
                 _updateUnpaidBalances = true;
             }
         } else {
             // Not enough to pay out; record and keep success=false for rewards.
-            _unpaidRewards = _rewardPortion.toUint128();
+            _unpaidRewards = _rewardPortion.toUint120();
             if (_unpaidRewards > _unpaid.rewards) _updateUnpaidBalances = true;
         }
 
         bool _commissionSucceeded = true;
         bool _donationSucceeded = true;
         if (_validatorCommission > 0 || _shMonadDonation > 0) {
-            try this.sendCommissionAndDonation(_config.commissionRecipient, _validatorCommission, _shMonadDonation)
-            returns (bool commissionSucceeded, bool donationSucceeded) {
+            try this.sendCommissionAndDonation(
+                _config.commissionRecipient, _validatorCommission, _shMonadDonation
+            ) returns (
+                bool commissionSucceeded, bool donationSucceeded
+            ) {
                 _commissionSucceeded = commissionSucceeded;
                 _donationSucceeded = donationSucceeded;
             } catch {
@@ -218,16 +248,27 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
             }
         }
 
-        // Success only if all intended payouts succeeded; partial effects are kept via unpaid balances.
+        // Success only if all intended payouts succeeded. Rewards and validator commission use unpaid buffers;
+        // failed donations are left in the coinbase balance and retried implicitly via the next split.
         success = _rewardsSucceeded && _commissionSucceeded && _donationSucceeded;
 
         if (_updateUnpaidBalances) {
             s_unpaid = UnpaidBalances({
-                commission: _unpaidCommission.toUint120(),
-                rewards: _unpaidRewards.toUint120(),
-                alwaysTrue: true
+                commission: _unpaidCommission.toUint120(), rewards: _unpaidRewards.toUint120(), alwaysTrue: true
             });
         }
+
+        emit CoinbaseSettled(
+            _currentBalance,
+            _priorityCommission,
+            _shMonadDonation,
+            _priorityStakers,
+            _rewardsSucceeded ? _rewardPayout : 0,
+            _commissionSucceeded ? _validatorCommission : 0,
+            _donationSucceeded ? _shMonadDonation : 0,
+            _unpaidRewards,
+            _unpaidCommission
+        );
     }
 
     /// @custom:selector 0x97751992
@@ -247,7 +288,8 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
         returns (bool commissionSucceeded, bool donationSucceeded)
     {
         // Send commission to recipient and donation to shMonad (where it counts as revenue).
-        // Transfers are independent; failures are reported via return values for unpaid tracking.
+        // Transfers are independent; only commission participates in unpaid tracking.
+        // Failed donations remain in the coinbase balance and are retried implicitly on the next split.
         commissionSucceeded = true;
         donationSucceeded = true;
         if (validatorCommission > 0) {
@@ -381,7 +423,9 @@ contract Coinbase is ICoinbase, ReentrancyGuardTransient {
     function _sendRewards(uint64 validatorId, uint256 rewardAmount) internal returns (bool) {
         try STAKING.externalReward{ value: rewardAmount, gas: STAKING_GAS_EXTERNAL_REWARD + STAKING_GAS_BUFFER }(
             validatorId
-        ) returns (bool _precompileSuccess) {
+        ) returns (
+            bool _precompileSuccess
+        ) {
             return _precompileSuccess;
         } catch {
             return false;

@@ -176,6 +176,26 @@ contract AccountingLibTest is Test {
         assertEq(_currentAssets, 0, "Should saturate to zero when balance insufficient");
     }
 
+    function test_AccountingLib_currentAssets_excludesIsolatedLiquidAssets() public pure {
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 100 ether, reservedAmount: 20 ether });
+
+        AtomicCapital memory _atomic = AtomicCapital({ allocatedAmount: 30 ether, distributedAmount: 10 ether });
+
+        uint256 _currentAssets = AccountingLib.currentAssets(_capital, _atomic, 80 ether, 12 ether);
+
+        assertEq(_currentAssets, 28 ether, "Should carve isolated liquid assets out of pooled current assets");
+    }
+
+    function test_AccountingLib_currentAssets_saturatesWhenIsolatedLiquidExceedsCurrent() public pure {
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 100 ether, reservedAmount: 20 ether });
+
+        AtomicCapital memory _atomic = AtomicCapital({ allocatedAmount: 30 ether, distributedAmount: 10 ether });
+
+        uint256 _currentAssets = AccountingLib.currentAssets(_capital, _atomic, 60 ether, 25 ether);
+
+        assertEq(_currentAssets, 0, "Should saturate when isolated liquid assets exceed current assets");
+    }
+
     function testFuzz_AccountingLib_currentAssets(
         uint128 allocated,
         uint128 distributed,
@@ -199,6 +219,32 @@ contract AccountingLibTest is Test {
         } else {
             assertEq(_currentAssets, 0, "Fuzz: saturates to zero");
         }
+    }
+
+    function testFuzz_AccountingLib_currentAssets_excludesIsolatedLiquidAssets(
+        uint128 allocated,
+        uint128 distributed,
+        uint128 reserved,
+        uint128 balance,
+        uint128 isolatedLiquidAssets
+    )
+        public
+        pure
+    {
+        vm.assume(allocated >= distributed);
+
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 100 ether, reservedAmount: reserved });
+
+        AtomicCapital memory _atomic = AtomicCapital({ allocatedAmount: allocated, distributedAmount: distributed });
+
+        uint256 _atomicAssets = uint256(allocated) - uint256(distributed);
+        uint256 _baseCurrentAssets = balance > _atomicAssets + reserved ? balance - _atomicAssets - reserved : 0;
+        uint256 _expected =
+            _baseCurrentAssets > isolatedLiquidAssets ? _baseCurrentAssets - isolatedLiquidAssets : 0;
+
+        uint256 _currentAssets = AccountingLib.currentAssets(_capital, _atomic, balance, isolatedLiquidAssets);
+
+        assertEq(_currentAssets, _expected, "Fuzz: isolated liquid assets should be carved out");
     }
 
     // ================================
@@ -330,6 +376,68 @@ contract AccountingLibTest is Test {
         assertEq(_equity, _totalAssets - _totalLiabilities, "Fuzz: accounting equation must hold");
     }
 
+    function test_AccountingLib_totalEquity_excludesIsolatedTotalAssets() public pure {
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 100 ether, reservedAmount: 20 ether });
+
+        CurrentLiabilities memory _liabilities =
+            CurrentLiabilities({ redemptionsPayable: 10 ether, rewardsPayable: 5 ether });
+
+        AdminValues memory _admin = _mockAdmin(5 ether);
+
+        uint256 _equity = AccountingLib.totalEquity(_capital, _liabilities, _admin, 60 ether, 35 ether);
+
+        assertEq(_equity, 105 ether, "Should carve isolated assets out of pooled equity");
+    }
+
+    function test_AccountingLib_totalEquity_saturatesWhenIsolatedExceedsTotalEquity() public pure {
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 10 ether, reservedAmount: 0 });
+
+        CurrentLiabilities memory _liabilities =
+            CurrentLiabilities({ redemptionsPayable: 5 ether, rewardsPayable: 2 ether });
+
+        AdminValues memory _admin = _mockAdmin(3 ether);
+
+        uint256 _equity = AccountingLib.totalEquity(_capital, _liabilities, _admin, 20 ether, 25 ether);
+
+        assertEq(_equity, 0, "Should saturate when isolated assets exceed total equity");
+    }
+
+    function testFuzz_AccountingLib_totalEquity_excludesIsolatedTotalAssets(
+        uint128 staked,
+        uint128 balance,
+        uint128 redemptions,
+        uint128 rewards,
+        uint128 zeroYield,
+        uint128 isolatedTotalAssets
+    )
+        public
+        pure
+    {
+        redemptions = uint128(bound(redemptions, 0, type(uint128).max / 4));
+        rewards = uint128(bound(rewards, 0, type(uint128).max / 4));
+        zeroYield = uint128(bound(zeroYield, 0, type(uint128).max / 4));
+
+        uint256 _totalLiabilities = uint256(redemptions) + uint256(rewards) + uint256(zeroYield);
+        uint256 _minAsset = (_totalLiabilities / 2) + 1;
+        staked = uint128(bound(staked, _minAsset, type(uint128).max / 2));
+        balance = uint128(bound(balance, _minAsset, type(uint128).max / 2));
+
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: staked, reservedAmount: 0 });
+
+        CurrentLiabilities memory _liabilities =
+            CurrentLiabilities({ redemptionsPayable: redemptions, rewardsPayable: rewards });
+
+        AdminValues memory _admin = _mockAdmin(zeroYield);
+
+        uint256 _totalEquity = AccountingLib.totalEquity(_capital, _liabilities, _admin, balance);
+        uint256 _expected =
+            _totalEquity > isolatedTotalAssets ? _totalEquity - isolatedTotalAssets : 0;
+
+        uint256 _equity = AccountingLib.totalEquity(_capital, _liabilities, _admin, balance, isolatedTotalAssets);
+
+        assertEq(_equity, _expected, "Fuzz: isolated assets should be carved out of pooled equity");
+    }
+
     // ================================
     // maximumNewGlobalRedemptionAmount Tests
     // ================================
@@ -371,6 +479,105 @@ contract AccountingLibTest is Test {
         assertEq(_maxRedemption, 0, "Should saturate to zero when pending exceeds equity");
     }
 
+    function test_AccountingLib_maximumNewGlobalRedemptionAmount_excludesPendingAndIsolatedAssets() public pure {
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 100 ether, reservedAmount: 20 ether });
+
+        CurrentLiabilities memory _liabilities =
+            CurrentLiabilities({ redemptionsPayable: 10 ether, rewardsPayable: 5 ether });
+
+        AdminValues memory _admin = _mockAdmin(5 ether);
+
+        StakingEscrow memory _pending = StakingEscrow({ pendingStaking: 30 ether, pendingUnstaking: 0, alwaysTrue: true });
+
+        uint256 _maxRedemption =
+            AccountingLib.maximumNewGlobalRedemptionAmount(_capital, _liabilities, _admin, _pending, 60 ether, 35 ether);
+
+        assertEq(_maxRedemption, 75 ether, "Should exclude isolated assets and pending staking");
+    }
+
+    function test_AccountingLib_maximumNewGlobalRedemptionAmount_saturatesWhenPendingExceedsPostIsolatedEquity()
+        public
+        pure
+    {
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 20 ether, reservedAmount: 0 });
+
+        CurrentLiabilities memory _liabilities =
+            CurrentLiabilities({ redemptionsPayable: 5 ether, rewardsPayable: 2 ether });
+
+        AdminValues memory _admin = _mockAdmin(3 ether);
+
+        StakingEscrow memory _pending = StakingEscrow({ pendingStaking: 9 ether, pendingUnstaking: 0, alwaysTrue: true });
+
+        uint256 _maxRedemption =
+            AccountingLib.maximumNewGlobalRedemptionAmount(_capital, _liabilities, _admin, _pending, 20 ether, 25 ether);
+
+        assertEq(_maxRedemption, 0, "Should saturate when pending staking exceeds post-isolated equity");
+    }
+
+    function test_AccountingLib_maximumNewGlobalRedemptionAmount_saturatesWhenIsolatedExceedsTotalEquity()
+        public
+        pure
+    {
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 20 ether, reservedAmount: 0 });
+
+        CurrentLiabilities memory _liabilities =
+            CurrentLiabilities({ redemptionsPayable: 5 ether, rewardsPayable: 2 ether });
+
+        AdminValues memory _admin = _mockAdmin(3 ether);
+
+        StakingEscrow memory _pending = StakingEscrow({ pendingStaking: 0, pendingUnstaking: 0, alwaysTrue: true });
+
+        uint256 _maxRedemption =
+            AccountingLib.maximumNewGlobalRedemptionAmount(_capital, _liabilities, _admin, _pending, 20 ether, 35 ether);
+
+        assertEq(_maxRedemption, 0, "Should stay zero when isolated carveout consumes total equity");
+    }
+
+    function testFuzz_AccountingLib_maximumNewGlobalRedemptionAmount_excludesPendingAndIsolatedAssets(
+        uint128 staked,
+        uint128 balance,
+        uint128 redemptions,
+        uint128 rewards,
+        uint128 zeroYield,
+        uint120 pendingStaking,
+        uint128 isolatedTotalAssets
+    )
+        public
+        pure
+    {
+        redemptions = uint128(bound(redemptions, 0, type(uint128).max / 4));
+        rewards = uint128(bound(rewards, 0, type(uint128).max / 4));
+        zeroYield = uint128(bound(zeroYield, 0, type(uint128).max / 4));
+
+        uint256 _totalLiabilities = uint256(redemptions) + uint256(rewards) + uint256(zeroYield);
+        uint256 _minAsset = (_totalLiabilities / 2) + 1;
+        staked = uint128(bound(staked, _minAsset, type(uint128).max / 2));
+        balance = uint128(bound(balance, _minAsset, type(uint128).max / 2));
+
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: staked, reservedAmount: 0 });
+
+        CurrentLiabilities memory _liabilities =
+            CurrentLiabilities({ redemptionsPayable: redemptions, rewardsPayable: rewards });
+
+        AdminValues memory _admin = _mockAdmin(zeroYield);
+
+        StakingEscrow memory _pending =
+            StakingEscrow({ pendingStaking: pendingStaking, pendingUnstaking: 0, alwaysTrue: true });
+
+        uint256 _totalEquity = AccountingLib.totalEquity(_capital, _liabilities, _admin, balance);
+        uint256 _postIsolatedEquity =
+            _totalEquity > isolatedTotalAssets ? _totalEquity - isolatedTotalAssets : 0;
+        uint256 _expected =
+            _postIsolatedEquity > pendingStaking ? _postIsolatedEquity - pendingStaking : 0;
+
+        uint256 _maxRedemption =
+            AccountingLib.maximumNewGlobalRedemptionAmount(
+                _capital, _liabilities, _admin, _pending, balance, isolatedTotalAssets
+            );
+
+        assertEq(_maxRedemption, _expected, "Fuzz: pending staking should reduce post-isolated equity");
+    }
+
     // ================================
     // goodwill Tests
     // ================================
@@ -402,6 +609,57 @@ contract AccountingLibTest is Test {
         uint256 _goodwill = AccountingLib.goodwill(_capital, _atomic, _cashFlows, 60 ether);
 
         assertEq(_goodwill, 0, "Goodwill should saturate to zero");
+    }
+
+    function test_AccountingLib_goodwill_excludesIsolatedLiquidAssets() public pure {
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 100 ether, reservedAmount: 20 ether });
+
+        AtomicCapital memory _atomic = AtomicCapital({ allocatedAmount: 30 ether, distributedAmount: 10 ether });
+
+        CashFlows memory _cashFlows = CashFlows({ queueToStake: 5 ether, queueForUnstake: 0, alwaysTrue: true });
+
+        uint256 _goodwill = AccountingLib.goodwill(_capital, _atomic, _cashFlows, 80 ether, 12 ether);
+
+        assertEq(_goodwill, 23 ether, "Should carve isolated liquid assets out of pooled goodwill");
+    }
+
+    function test_AccountingLib_goodwill_saturatesAfterIsolatedLiquidCarveout() public pure {
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 100 ether, reservedAmount: 20 ether });
+
+        AtomicCapital memory _atomic = AtomicCapital({ allocatedAmount: 30 ether, distributedAmount: 10 ether });
+
+        CashFlows memory _cashFlows = CashFlows({ queueToStake: 12 ether, queueForUnstake: 0, alwaysTrue: true });
+
+        uint256 _goodwill = AccountingLib.goodwill(_capital, _atomic, _cashFlows, 60 ether, 10 ether);
+
+        assertEq(_goodwill, 0, "Should saturate after isolated liquid and staking queue are excluded");
+    }
+
+    function testFuzz_AccountingLib_goodwill_excludesIsolatedLiquidAssets(
+        uint128 allocated,
+        uint128 distributed,
+        uint128 reserved,
+        uint120 queueToStake,
+        uint128 balance,
+        uint128 isolatedLiquidAssets
+    )
+        public
+        pure
+    {
+        vm.assume(allocated >= distributed);
+
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: 100 ether, reservedAmount: reserved });
+
+        AtomicCapital memory _atomic = AtomicCapital({ allocatedAmount: allocated, distributedAmount: distributed });
+
+        CashFlows memory _cashFlows = CashFlows({ queueToStake: queueToStake, queueForUnstake: 0, alwaysTrue: true });
+
+        uint256 _currentAssets = AccountingLib.currentAssets(_capital, _atomic, balance, isolatedLiquidAssets);
+        uint256 _expected = _currentAssets > queueToStake ? _currentAssets - queueToStake : 0;
+
+        uint256 _goodwill = AccountingLib.goodwill(_capital, _atomic, _cashFlows, balance, isolatedLiquidAssets);
+
+        assertEq(_goodwill, _expected, "Fuzz: goodwill should subtract queue from post-isolated current assets");
     }
 
     // ================================
@@ -445,6 +703,47 @@ contract AccountingLibTest is Test {
         // ASSETS = EQUITY + LIABILITIES
         assertEq(_totalAssets, _equity + _computedLiabilities, "Invariant: ASSETS = EQUITY + LIABILITIES");
         assertEq(_totalLiabilities, _computedLiabilities, "Pre-computed should match library function");
+    }
+
+    function testFuzz_AccountingLib_invariant_isolatedAssetsCarveOutOfEquity(
+        uint128 staked,
+        uint128 balance,
+        uint128 redemptions,
+        uint128 rewards,
+        uint128 zeroYield,
+        uint128 isolatedTotalAssets
+    )
+        public
+        pure
+    {
+        redemptions = uint128(bound(redemptions, 0, type(uint128).max / 4));
+        rewards = uint128(bound(rewards, 0, type(uint128).max / 4));
+        zeroYield = uint128(bound(zeroYield, 0, type(uint128).max / 4));
+
+        uint256 _totalLiabilities = uint256(redemptions) + uint256(rewards) + uint256(zeroYield);
+        uint256 _minAsset = (_totalLiabilities / 2) + 1;
+        staked = uint128(bound(staked, _minAsset, type(uint128).max / 2));
+        balance = uint128(bound(balance, _minAsset, type(uint128).max / 2));
+
+        WorkingCapital memory _capital = WorkingCapital({ stakedAmount: staked, reservedAmount: 0 });
+
+        CurrentLiabilities memory _liabilities =
+            CurrentLiabilities({ redemptionsPayable: redemptions, rewardsPayable: rewards });
+
+        AdminValues memory _admin = _mockAdmin(zeroYield);
+
+        uint256 _totalEquity = AccountingLib.totalEquity(_capital, _liabilities, _admin, balance);
+        isolatedTotalAssets = uint128(bound(isolatedTotalAssets, 0, _totalEquity));
+
+        uint256 _pooledEquity =
+            AccountingLib.totalEquity(_capital, _liabilities, _admin, balance, isolatedTotalAssets);
+        uint256 _totalAssets = uint256(staked) + uint256(balance);
+
+        assertEq(
+            _pooledEquity + _totalLiabilities + isolatedTotalAssets,
+            _totalAssets,
+            "Invariant: pooled equity plus liabilities plus isolated assets equals assets"
+        );
     }
 
     function testFuzz_AccountingLib_invariant_contraAssetLogic(uint128 allocated, uint128 distributed) public pure {

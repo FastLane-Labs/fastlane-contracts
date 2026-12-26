@@ -11,7 +11,7 @@ import { ShMonad } from "../../../src/shmonad/ShMonad.sol";
 contract ShMonadV2 is ShMonad {
     uint256 public newFeature;
 
-    constructor() { }
+    constructor(address holisticMonProxy) ShMonad(holisticMonProxy) { }
 
     // We can add new functions without changing the reinitializer
     function setNewFeature(uint256 _value) external onlyOwner {
