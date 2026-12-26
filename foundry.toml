@@ -26,6 +26,21 @@
   quote_style = "double"
   tab_width = 4
   wrap_comments = true
-  ignore = ["./**/*.t.sol", "src/atlas/core/Storage.sol", "src/task-manager/core/Storage.sol"]
+  # Preserve the exact source bytes in the v1.2 compiler metadata.
+  ignore = [
+    "./**/*.t.sol",
+    "src/atlas/core/Storage.sol",
+    "src/task-manager/core/Storage.sol",
+    "src/shmonad/Coinbase.sol",
+    "src/shmonad/CoinbaseUpgradeable.sol",
+    "src/shmonad/FLERC4626.sol",
+    "src/shmonad/Policies.sol",
+    "src/shmonad/PrecompileHelpers.sol",
+    "src/shmonad/ShMonad.sol",
+    "src/shmonad/StakeTracker.sol",
+    "src/shmonad/ValidatorRegistry.sol",
+    "src/shmonad/interfaces/IShMonad.sol",
+    "src/shmonad/libraries/StakeAllocationLib.sol",
+  ]
 
 # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options

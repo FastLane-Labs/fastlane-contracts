@@ -455,7 +455,10 @@ contract TestShMonad is ShMonad {
         s_pooledDepositActivationEpochs[validatorId][N(epochPointer)] = activationEpoch;
     }
 
-    function exposePooledDepositActivationEpoch(uint64 validatorId, int256 epochPointer)
+    function exposePooledDepositActivationEpoch(
+        uint64 validatorId,
+        int256 epochPointer
+    )
         external
         view
         returns (uint64)
@@ -825,7 +828,11 @@ contract TestShMonad is ShMonad {
         return _getGrossAndFeeFromNetAssets(netAssets);
     }
 
-    function quoteFeeFromGrossAssetsNoLiquidityLimit(uint256 grossRequested) external view returns (uint256 feeAssets) {
+    function quoteFeeFromGrossAssetsNoLiquidityLimit(uint256 grossRequested)
+        external
+        view
+        returns (uint256 feeAssets)
+    {
         feeAssets = _quoteFeeFromGrossAssetsNoLiquidityLimit(grossRequested);
     }
 
