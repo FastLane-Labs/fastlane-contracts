@@ -2,7 +2,7 @@
 pragma solidity >=0.8.28 <0.9.0;
 
 import { Vm } from "forge-std/Vm.sol";
-import { ShMonadBaseTest } from "../base/BaseTest.t.sol";
+import { BaseTest } from "../base/BaseTest.t.sol";
 import {
     TARGET_FLOAT,
     FLOAT_PLACEHOLDER,
@@ -20,7 +20,7 @@ import { ValidatorStats, Epoch } from "../../src/shmonad/Types.sol";
 import { TestShMonad } from "../base/helpers/TestShMonad.sol";
 import { MockMonadStakingPrecompile } from "../../src/shmonad/mocks/MockMonadStakingPrecompile.sol";
 
-contract StakeTrackerUnstakeFlowsTest is ShMonadBaseTest {
+contract StakeTrackerUnstakeFlowsTest is BaseTest {
     address public alice;
     address public bob;
 

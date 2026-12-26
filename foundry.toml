@@ -18,6 +18,10 @@
   fuzz = { runs = 10_000 }
   verbosity = 3
 
+[profile.fork]
+  fuzz = { runs = 100 }
+  invariant = { runs = 100 }
+
 [fmt]
   bracket_spacing = true
   int_types = "long"

@@ -653,3 +653,6 @@ abstract contract ShMonadBaseTest is Test, TestConstants {
         require(_currentAtomicLiquidity() >= minLiquidity, "Atomic pool liquidity seeding failed");
     }
 }
+
+// The public test harness only needs the shMonad setup shared by the staking and fork suites.
+abstract contract BaseTest is ShMonadBaseTest { }

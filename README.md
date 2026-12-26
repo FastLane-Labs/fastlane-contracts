@@ -22,6 +22,22 @@ The [shMON proxy](https://monadscan.com/address/0x1b68626dca36c7fe922fd2d55e4f63
 
 From a recursive clone, run `forge test --match-contract MainnetBytecodeTest` to check the deployment input and runtime bytecode, including Solidity metadata. The test uses the pinned compiler settings and dependencies and runs locally.
 
+#### Running the shMonad tests
+
+Run the Solidity suite and the Python tests for the upgrade scripts from the repository root.
+
+```sh
+forge test
+python3 -B -m unittest discover -s test/shmonad -p '*_test.py'
+```
+
+For the [mainnet fork tests](./test/fork), set `MONAD_MAINNET_RPC_URL` to an archive RPC endpoint. The staking tests use the Python snapshot helper through Foundry FFI. The timelock rehearsal requires a block before the v1.2 upgrade.
+
+```sh
+FOUNDRY_PROFILE=fork FORK_MAINNET_SEED_STAKING_PRECOMPILE=1 MONAD_MAINNET_FORK_BLOCK=108665495 \
+  forge test --ffi --match-path 'test/fork/*.t.sol'
+```
+
 ## Experimental Protocols (Testnet Only)
 
 The following protocols are experimental and currently deployed only on testnet. They are yet to be launched on mainnet. For reference implementations, see the [`testnet-shmonad-v0`](https://github.com/FastLane-Labs/fastlane-contracts/tree/testnet-shmonad-v0) branch.

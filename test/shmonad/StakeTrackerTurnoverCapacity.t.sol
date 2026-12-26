@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity >=0.8.28 <0.9.0;
 
-import { ShMonadBaseTest } from "../base/BaseTest.t.sol";
+import { BaseTest } from "../base/BaseTest.t.sol";
 import { TestShMonad } from "../base/helpers/TestShMonad.sol";
 import { DUST_THRESHOLD, MIN_VALIDATOR_DEPOSIT, POOLED_WITHDRAW_ID_MIN } from "../../src/shmonad/Constants.sol";
 import { MockMonadStakingPrecompile } from "../../src/shmonad/mocks/MockMonadStakingPrecompile.sol";
 import { Epoch } from "../../src/shmonad/Types.sol";
 
-contract StakeTrackerTurnoverCapacityTest is ShMonadBaseTest {
+contract StakeTrackerTurnoverCapacityTest is BaseTest {
     TestShMonad internal testShMonad;
 
     function setUp() public override {
