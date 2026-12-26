@@ -31,10 +31,11 @@ forge test
 python3 -B -m unittest discover -s test/shmonad -p '*_test.py'
 ```
 
-For the [mainnet fork tests](./test/fork), set `MONAD_MAINNET_RPC_URL` to an archive RPC endpoint. The staking tests use the Python snapshot helper through Foundry FFI. The timelock rehearsal requires a block before the v1.2 upgrade.
+For the [mainnet fork tests](./test/fork), set `MONAD_MAINNET_RPC_URL` to an archive RPC endpoint. The staking tests use the Python snapshot helper through Foundry FFI. Block 107,500,000 predates the ProxyAdmin ownership transfer, so the timelock rehearsal can simulate that transfer and the upgrade on a local fork.
 
 ```sh
-FOUNDRY_PROFILE=fork FORK_MAINNET_SEED_STAKING_PRECOMPILE=1 MONAD_MAINNET_FORK_BLOCK=108665495 \
+FOUNDRY_PROFILE=fork FORK_MAINNET_SEED_STAKING_PRECOMPILE=1 FORK_MAINNET_VALIDATOR_IDS=3,6 \
+  FORK_MAINNET_PIN_BLOCK=107500000 MONAD_MAINNET_FORK_BLOCK=107500000 \
   forge test --ffi --match-path 'test/fork/*.t.sol'
 ```
 
